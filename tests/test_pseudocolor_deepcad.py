@@ -145,3 +145,80 @@ def test_pseudocolor_tiff_applies_deepcad_overlay_before_coloring(tmp_path):
     assert not np.array_equal(raw_rgb, deepcad_rgb)
     assert np.all(deepcad_rgb[..., 0] == 0)
     assert np.all(deepcad_rgb[..., 2] == 0)
+
+
+def build_save_app(tmp_path, channel_movies, colors):
+    app = NewLightApp.__new__(NewLightApp)
+    app.state = core.AnalysisState(
+        movie=np.maximum.reduce(channel_movies).astype(np.float32),
+        converted_channel_movies=tuple(channel_movies),
+        channel_colors=tuple(colors),
+        fs=10.0,
+    )
+    app.require_movie = lambda: True
+    app.ask_current_movie_save_path = lambda: tmp_path / "session.tif"
+    app.movie_output_bit_depth = lambda path: 16
+    app.display_controls = lambda: (1.0, 99.0, 0.0, 100.0)
+    app.deepcad_enabled_var = Value(False)
+    app.deepcad_weight = lambda: 0.5
+    app.deepcad_cache_is_current = lambda: False
+    app.deepcad_denoised_channels = ()
+    app.session_temp_dir = tmp_path
+    app.log = lambda *args, **kwargs: None
+    app.redraw = lambda **kwargs: None
+    app.clear_channel_render_cache = lambda: None
+    tasks = []
+    app.enqueue_task = lambda label, worker, finish=None, **kwargs: tasks.append(
+        (label, worker, finish)
+    )
+    return app, tasks
+
+
+def test_pseudocolor_save_emits_one_file_per_channel_colored_with_its_own_color(tmp_path):
+    green = np.linspace(0.0, 100.0, 2 * 4 * 5, dtype=np.float32).reshape(2, 4, 5)
+    red = np.linspace(100.0, 0.0, 2 * 4 * 5, dtype=np.float32).reshape(2, 4, 5)
+    app, tasks = build_save_app(tmp_path, (green, red), ("green", "red"))
+
+    app.save_current_movie()
+    assert len(tasks) == 1
+    cancel_event = mock.Mock()
+    cancel_event.is_set.return_value = False
+    payload = tasks[0][1](cancel_event)
+
+    merged = tifffile.imread(payload["path"])
+    assert [item.name for item in payload["channel_paths"]] == [
+        "session_绿色.tif",
+        "session_红色.tif",
+    ]
+    # The merged stack carries both colors; each single-channel file carries exactly one.
+    assert np.any(merged[..., 1] > 0) and np.any(merged[..., 0] > 0)
+    green_only = tifffile.imread(payload["channel_paths"][0])
+    red_only = tifffile.imread(payload["channel_paths"][1])
+    np.testing.assert_array_equal(green_only[..., 0], np.zeros_like(green_only[..., 0]))
+    np.testing.assert_array_equal(green_only[..., 2], np.zeros_like(green_only[..., 2]))
+    np.testing.assert_array_equal(red_only[..., 1], np.zeros_like(red_only[..., 1]))
+    np.testing.assert_array_equal(red_only[..., 2], np.zeros_like(red_only[..., 2]))
+    assert np.any(red_only[..., 0] > 0)
+
+    # A single-channel session must not gain a pointless duplicate file.
+    app_one, tasks_one = build_save_app(tmp_path, (green,), ("green",))
+    app_one.ask_current_movie_save_path = lambda: tmp_path / "single.tif"
+    app_one.save_current_movie()
+    payload_one = tasks_one[0][1](cancel_event)
+    assert payload_one["channel_paths"] == []
+
+
+def test_pseudocolor_save_dedupes_the_color_suffix_when_two_channels_share_a_color(tmp_path):
+    a = np.linspace(0.0, 90.0, 2 * 3 * 3, dtype=np.float32).reshape(2, 3, 3)
+    b = np.linspace(20.0, 110.0, 2 * 3 * 3, dtype=np.float32).reshape(2, 3, 3)
+    app, tasks = build_save_app(tmp_path, (a, b), ("green", "green"))
+
+    app.save_current_movie()
+    cancel_event = mock.Mock()
+    cancel_event.is_set.return_value = False
+    payload = tasks[0][1](cancel_event)
+
+    assert [item.name for item in payload["channel_paths"]] == [
+        "session_绿色.tif",
+        "session_绿色_ch2.tif",
+    ]

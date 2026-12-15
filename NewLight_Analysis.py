@@ -5210,17 +5210,21 @@ class NewLightApp:
                         cancel_event,
                     )
                 path.parent.mkdir(parents=True, exist_ok=True)
+                display_kwargs = {
+                    "shadows": shadows,
+                    "highlights": highlights,
+                    "brightness": brightness,
+                    "contrast": contrast,
+                }
+                overlays = tuple(denoised_channels)
                 if path.suffix.lower() in {".tif", ".tiff"}:
                     core.save_channel_pseudocolor_tiff(
                         channel_movies,
                         channel_colors,
                         str(path),
-                        shadows=shadows,
-                        highlights=highlights,
-                        brightness=brightness,
-                        contrast=contrast,
-                        overlay_movies=denoised_channels,
+                        overlay_movies=overlays,
                         overlay_weight=weight,
+                        **display_kwargs,
                     )
                 else:
                     core.save_channel_pseudocolor_avi(
@@ -5228,24 +5232,61 @@ class NewLightApp:
                         channel_colors,
                         str(path),
                         fs=fs,
-                        shadows=shadows,
-                        highlights=highlights,
-                        brightness=brightness,
-                        contrast=contrast,
-                        overlay_movies=denoised_channels,
+                        overlay_movies=overlays,
                         overlay_weight=weight,
+                        **display_kwargs,
                     )
+                # 合成那一份把各通道的彩色压在同一个像素上，存完就再也分不开取数了。
+                # 所以用同一套显示设置再按通道各写一份，文件名尾缀用界面上的颜色名。
+                channel_paths = []
+                if len(channel_movies) >= 2:
+                    color_names = core.channel_colors_for_count(channel_colors, len(channel_movies))
+                    single_overlays = overlays if len(overlays) == len(channel_movies) else ()
+                    for idx, (channel_movie, color_name) in enumerate(zip(channel_movies, color_names), start=1):
+                        if cancel_event.is_set():
+                            raise TaskCancelled()
+                        label = CHANNEL_COLOR_LABELS.get(color_name, color_name)
+                        stem = f"{path.stem}_{label}"
+                        if any(existing.stem == stem for existing in channel_paths):
+                            stem = f"{stem}_ch{idx}"
+                        channel_path = path.with_name(f"{stem}{path.suffix}")
+                        channel_overlay = (single_overlays[idx - 1],) if single_overlays else ()
+                        if path.suffix.lower() in {".tif", ".tiff"}:
+                            core.save_channel_pseudocolor_tiff(
+                                [channel_movie],
+                                [color_name],
+                                str(channel_path),
+                                overlay_movies=channel_overlay,
+                                overlay_weight=weight,
+                                **display_kwargs,
+                            )
+                        else:
+                            core.save_channel_pseudocolor_avi(
+                                [channel_movie],
+                                [color_name],
+                                str(channel_path),
+                                fs=fs,
+                                overlay_movies=channel_overlay,
+                                overlay_weight=weight,
+                                **display_kwargs,
+                            )
+                        channel_paths.append(channel_path)
                 if cancel_event.is_set():
                     raise TaskCancelled()
                 return {
                     "path": path,
+                    "channel_paths": channel_paths,
                     "movie": denoised_movie,
                     "channels": tuple(denoised_channels),
                     "invalid_start_frames": invalid_start_frames,
                     "log": deepcad_log,
                 }
 
-            task_label = "DeepCAD-RT 降噪并保存伪彩视频" if deepcad_enabled else "保存伪彩视频"
+            task_label = (
+                "DeepCAD-RT 降噪并保存伪彩视频（合成 + 各颜色单通道）"
+                if deepcad_enabled
+                else "保存伪彩视频（合成 + 各颜色单通道）"
+            )
             self.enqueue_task(task_label, save_pseudocolor, self._finish_pseudocolor_save)
             return
 
@@ -5403,6 +5444,11 @@ class NewLightApp:
             self.redraw(preserve_view=True)
         prefix = "DeepCAD-RT 伪彩视频" if payload.get("channels") else "伪彩视频"
         self.log(f"{prefix}已保存：{payload['path']}")
+        channel_paths = list(payload.get("channel_paths", ()) or ())
+        if channel_paths:
+            self.log(
+                f"{prefix}另存各颜色单通道：{', '.join(str(item.name) for item in channel_paths)}"
+            )
         log = str(payload.get("log", "")).strip()
         if log:
             self.log(log[-800:])
