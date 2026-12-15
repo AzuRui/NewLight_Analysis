@@ -2503,3 +2503,74 @@
   又超时（`WinError 10060`）才补的：脚本按下载器同款口径两条路都试（浏览器端点 +
   `api.github.com` 资产端点 `Accept: application/octet-stream`），实际由 **api 端点**服务，
   并且只认 `status==206` 才读 body——200 会把 473 MB 拉进内存。
+- 2026-12-15: 操作缓存文件夹落地（每步按序存无损 BigTIFF），并把 DeepCAD-RT 从"只叠显示层"改成"所见即所处理"。
+  **动因**：用户两条诉求其实是一件事——① "当前的降噪功能和滑动求bin功能不能一起使用，我希望滑动bin的功能，
+  也能和之前的程序一样对于降噪之后的视频直接处理"；② "专门做一个缓存用文件夹，输入视频后所有的操作都按序
+  对应运行情况的记录，保存为缓存，所有的显示都是按最后一个缓存视频作为当前，并对其进行再操作"。
+  我第一轮问的是"降噪什么时候进数据"，这是错的问题；缓存才是 agreed 的口径，降噪进数据只是它的一条推论。
+  **根因（结构问题，不是缺 UI 拦截）**：DeepCAD-RT 过去只活在渲染层——`display_image_for_render` 用
+  `core.blend_images(img, denoised_movie[frame], weight)`、`converted_color_image` 按通道混合，而
+  `apply_movie_operation.worker` 读的是 `self.state.movie` / `self.channel_movies()` 原值，`finish` 还调
+  `clear_deepcad_cache()` 且没有任何环节把降噪重排回来——所以一求 bin，降噪整层无声消失。
+  **口径（所见即所处理）**：新增 `deepcad_blend_is_active()`（开关 + 缓存新鲜 + 权重>0）与
+  `processing_movie()`/`processing_channel_movies()`；混合结果作为本步输入并**烘进这一步的缓存**，
+  `deepcad_weight` 记进 manifest，叠层随后清空所以不会二次混合；weight=1.0 即纯降噪。
+  Tk 变量只在 UI 线程读一次（`deepcad_blend_snapshot()`），worker 用 `blended_movie_inputs` /
+  `blended_channel_inputs` 吃快照——沿用本仓库"worker 不碰 Tk"的既有约定（对照 `projection_mode` 等
+  也都在 worker 外取值），我先写的 worker 内直读 Tk 版本已改掉，那是 Tcl 崩溃隐患。
+  **容器选型（实测，不是猜）**：MJPG AVI 出局——`save_movie_avi` 写死 8-bit MJPG，且
+  `tests/test_neuroalign_current_movie.py:155-180` 本身就把 AVI 读回断言成"近似"（mean|decoded−render| < 3.0），
+  缓存必须逐字节还原。定案 **float32 + zlib + `bigtiff=True`，每步每通道一个 .tif**。
+  在真实 1500×1024×1024 float32 解码（RAM 6,291,456,000 B）上量过（`step_cache_format/probe_bigtiff.json`）：
+  zlib_bigtiff 5,528,819,163 B（0.879×）写 6.66 s 读 4.27 s `exact=True`；level1 5,488,868,840（0.872×）
+  5.76/3.94 s；level9 无收益（5,528,814,129 B，6.97 s）；lzma 4,854,299,936（0.772×）但写 **109.41 s**，不可用；
+  不压 6,291,870,060（1.000×）5.84/2.73 s。整数值的原始 MJPG 解码划算得多：zlib → 941,075,594 B
+  = **0.150×**（`probe.log:16`）。`core.load_movie` 也能逐字节读回这些 .tif，所以缓存文件同时是可用交付件。
+  **两个坑已写进代码注释**：① 不带 `bigtiff=True` 的 zlib TIFF 超 4 GB 直接 `struct.error: argument out of range`
+  （整数帧能过、小数帧炸，第一轮探针因此漏判）；② `predictor=2` 对 float32 非法
+  （`cannot use <PREDICTOR.HORIZONTAL: 2> with dtype('<f4')`），压缩级别走 `compressionargs={"level": 1}` 而不是元组。
+  **实现**：`analysis_core.py` 新增缓存段——`STEP_CACHE_FORMAT="newlight_step_cache"`、
+  `step_cache_dir_for_source`、`step_artifact_name`/`save_step_channels`/`load_step_channels`、
+  `write_step_cache_manifest`（tmp + `os.replace` 原子写）、`read_step_cache`（缺失/坏 JSON/外来格式一律返回 None）、
+  `init_step_cache`/`append_step_entry`（重复步号报"重复"、保持有序）、`record_step_cache(..., files=)`
+  （数据已流式落盘就不再重写一遍）、`step_cache_total_bytes`、`ensure_step_cache_writable`
+  （返回 `(bool, reason)` 而不是抛，只读目录降级为纯内存）、`referenced_step_files`/`prune_orphan_step_files`。
+  文件夹默认 `<数据名>_NewLight缓存` 紧贴数据（冻结版 APP_DIR 在 Program Files 不可写），
+  用户设置键 `step_cache_dir` 可换根目录；`steps.json` 每步记 step/label/kind/parent/parameters/
+  workflow_step/deepcad_weight/fs/shape/frame_count/bytes/files。`NewLight_Analysis.py` 侧
+  `setup_step_cache` / `prepare_cache_step(label, channels, source_id=)` / `commit_cache_step` /
+  `discard_cache_step` / `queue_cache_step` / `make_step_cache_current`，底部工具栏空着的第 8 列加
+  "缓存步骤"按钮，面板复用 `show_parameter_panel` 新增的 `step_table` 字段类型（样式抄 `roi_table`，
+  没自创布局）。重开同一文件夹走"沿用已有操作缓存"分支，步号继续追加而不是从 0 重来。
+  **接线覆盖（"所有操作按序记录"）**：载入（`_pick_movie_source.finish`、`_finish_two_photon_folder`）＝第 000 步；
+  `apply_movie_operation`（时间 Bin、滑动平均、高斯、中值、背景扣…）；`confirm_auto_crop_edges`；
+  `run_image_shift_from_values`；`run_remove_vessels_from_values`；`run_caiman_motion_from_values`
+  （经 `_finish_caiman_motion(..., cache_meta=)`）；`append_channel_movies`（UI 线程改的数据，
+  用 `queue_cache_step` 排成独立任务写盘，绝不在 Tk 线程上做 I/O）。worker 写盘前用 `source_id`
+  复核"当前视频没被换掉"，过期的结果不占步号也不写文件；`finish` 里判定作废则 `discard_cache_step`
+  删掉已写出的字节；重开文件夹时 `prune_orphan_step_files` 扫掉未入库的残留。**故意仍不缓存的两处**：
+  `undo`（只回内存快照，日志里明说缓存文件夹仍保留全部步骤、可选任意一步设为当前）与 3159 行的合并视图重建（不是新数据）。
+  **实测（`step_cache_format/verify_all_steps_real.py` → `all_steps_real.log`：真实 Tk app + 真实任务队列 +
+  `example/2CAFE.avi` 副本 800×500×500 float32@10 Hz，一份在 RAM 800,000,000 B）**：000 载入 67,371,087 B（0.45 s）；
+  001 自动裁剪无效边缘 65,114,006 B（写+应用 2.21 s、读回 0.36 s、bit_exact=True、parameters.bounds=[8, 6, 492, 494]）；
+  002 时间 Bin 均值 30,380,129 B parent=1 frame_count=200；003 图像行偏移校正 34,340,791 B **deepcad_weight=0.7**，
+  缓存字节 == `shift(blend(raw, denoised, 0.7))`、!= `shift(raw)`，写完后叠层已清空（不会二次混合）；
+  004 去除血管/伪影 32,543,283 B threshold=88.0；005 CaImAn 运动矫正/去抖动 31,699,673 B，五项参数齐全；
+  006 新增1个通道 两文件 63,399,191 B，两通道各自 bit_exact、kind=通道；链条 parents=[None,0,1,2,3,4,5] 步号连续；
+  手工塞的 `step_099_被丢弃的写入.tif` 在重开时被清掉（`stray_gone=True`）；7 步 8 文件合计 324,848,160 B，
+  与 manifest 统计逐字节一致。
+  **另一条 e2e（`verify_step_cache_e2e.py` → `e2e_after_wiring.log`）**：切回第 000 步恢复逐比特一致的原始像素、
+  重开文件夹 `resumed_steps=[0,1] current=1` 后追加 `step=2 parent=1`、双通道步骤 `_ch1/_ch2` 可分、
+  `steps.json` 为合法 JSON 且按执行顺序；这段数据 3 步 252,285,112 B 对 800,000,000 B 内存。
+  **判据**：`tests/test_step_cache.py` 16 项、`tests/test_step_cache_all_steps.py` 10 项（真 Tk + 真任务队列，
+  逐条断言步号/parent/parameters 以及"缓存字节 == 当前显示像素"）、`tests/test_deepcad_preprocessing_input.py` 6 项
+  （含开关关闭、缓存过期、逐通道混合、finish 日志）。全量 `pytest tests -q` →
+  **1 failed, 507 passed, 1 skipped, 15 subtests passed in 31.71 s**；唯一失败是既有的
+  `test_caiman_headless.py::test_caiman_version_uses_bundled_release_without_git_or_package_directory`
+  （`newlight_cpu` 环境没有 torch，不是本轮回归）。
+  **同轮另一条（提交 `a2011e3`）**：多通道伪彩保存不再只出一张合成片，额外按颜色各出一路
+  （`session_绿色.tif` / `session_红色.tif`，重名时退 `_绿色_ch2`），任务标签与日志都写明"合成 + 各颜色单通道"。
+  **本次不做**：按用户"这次先不编译输出，我先测试"——**不重建 exe、不碰线上安装包**。主程序 .py 在 exe 的
+  PYZ 里，所以这些改动只在源码运行生效，装机版要等下一次重建。另外两条待定：分析后端
+  （CaImAn/NeuroAlign/NeuroSeg3）仍读未混合原片；降噪本身不单独占一步号而是并进紧随其后的那一步
+  （为保住实时权重滑杆预览），要不要给它独立编号等用户测完再定。

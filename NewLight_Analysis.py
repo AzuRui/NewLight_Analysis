@@ -1655,6 +1655,13 @@ class HeatmapVideoDialog(tk.Toplevel):
 
 
 class NewLightApp:
+    # Defaults so a worker can touch the step cache before the first dataset is loaded.
+    step_cache_dir = None
+    step_cache = None
+    step_cache_current = None
+    step_cache_selected = None
+    step_cache_error = ""
+
     def __init__(self, root):
         self.root = root
         self.root.title("NewLight_Analysis")
@@ -1726,6 +1733,11 @@ class NewLightApp:
         self.display_source = ("projection", "mean")
         self._converted_frame_cache = (None, None, None)
         self._converted_projection_cache = {}
+        self.step_cache_dir = None
+        self.step_cache = None
+        self.step_cache_current = None
+        self.step_cache_selected = None
+        self.step_cache_error = ""
         self.channel_color_buttons = []
         self.channel_palette_popup = None
         self.parameter_panel = None
@@ -2035,6 +2047,7 @@ class NewLightApp:
         ttk.Button(bottom, text="取消绘制", command=self.cancel_freehand).grid(row=0, column=5, padx=3)
         ttk.Button(bottom, text="删除最后 ROI", command=self.delete_last_roi).grid(row=0, column=6, padx=3)
         ttk.Button(bottom, text="显示 ROI 列表", command=self.show_roi_list).grid(row=0, column=7, padx=3)
+        ttk.Button(bottom, text="缓存步骤", command=self.show_step_cache_panel).grid(row=0, column=8, padx=3)
         ttk.Label(bottom, textvariable=self.status).grid(row=0, column=9, sticky="e")
 
         frame_bar = ttk.Frame(main, style="Toolbar.TFrame")
@@ -2632,6 +2645,65 @@ class NewLightApp:
                     table.see(selected_item)
                 row += 1
                 continue
+            if field_type == "step_table":
+                step_rows = tuple(spec.get("rows", ()))
+                if not step_rows:
+                    ttk.Label(
+                        self.parameter_content,
+                        text="当前没有缓存步骤。",
+                        style="Muted.TLabel",
+                    ).grid(row=row, column=0, sticky="ew", pady=4)
+                    row += 1
+                    continue
+                step_holder = ttk.Frame(self.parameter_content)
+                step_holder.grid(row=row, column=0, sticky="ew", pady=4)
+                step_holder.columnconfigure(0, weight=1)
+                step_table = ttk.Treeview(
+                    step_holder,
+                    columns=("label", "frames", "size"),
+                    show="tree headings",
+                    height=min(12, len(step_rows)),
+                )
+                step_table.heading("#0", text="步")
+                step_table.heading("label", text="操作")
+                step_table.heading("frames", text="帧")
+                step_table.heading("size", text="MB")
+                step_table.column("#0", width=36, minwidth=36, stretch=False, anchor="e")
+                step_table.column("label", width=150, minwidth=96, anchor="w")
+                step_table.column("frames", width=44, minwidth=40, anchor="e")
+                step_table.column("size", width=48, minwidth=44, anchor="e")
+                step_scrollbar = ttk.Scrollbar(step_holder, orient="vertical", command=step_table.yview)
+                step_table.configure(yscrollcommand=step_scrollbar.set)
+                step_table.grid(row=0, column=0, sticky="ew")
+                step_scrollbar.grid(row=0, column=1, sticky="ns")
+                step_indices = {}
+                for step_row in step_rows:
+                    item_id = f"step_{step_row['step']}"
+                    step_indices[item_id] = int(step_row["step"])
+                    step_table.insert(
+                        "",
+                        "end",
+                        iid=item_id,
+                        text=f"{int(step_row['step']):03d}",
+                        values=(step_row["label"], step_row["frames"], step_row["megabytes"]),
+                    )
+                on_step_select = spec.get("on_select")
+                if callable(on_step_select):
+                    def handle_step_selection(
+                        _event, tree=step_table, mapping=step_indices, callback=on_step_select
+                    ):
+                        selection = tree.selection()
+                        if selection and selection[0] in mapping:
+                            callback(mapping[selection[0]])
+
+                    step_table.bind("<<TreeviewSelect>>", handle_step_selection)
+                selected_step = spec.get("selected_index")
+                selected_step_item = f"step_{selected_step}"
+                if selected_step is not None and selected_step_item in step_indices:
+                    step_table.selection_set(selected_step_item)
+                    step_table.see(selected_step_item)
+                row += 1
+                continue
             item = ttk.Frame(self.parameter_content)
             item.grid(row=row, column=0, sticky="ew", pady=4)
             item.columnconfigure(0, weight=1)
@@ -3158,7 +3230,7 @@ class NewLightApp:
 
     def deepcad_cache_is_current(self):
         movie_current = (
-            self.deepcad_denoised_movie is not None
+            getattr(self, "deepcad_denoised_movie", None) is not None
             and self.state.movie is not None
             and self.deepcad_cache_movie_id == id(self.state.movie)
             and self.deepcad_cache_invalid_start_frames == self.state.invalid_start_frames
@@ -3174,6 +3246,54 @@ class NewLightApp:
             len(denoised_channels) == len(channels)
             and all(denoised.shape == raw.shape for raw, denoised in zip(channels, denoised_channels))
         )
+
+    def deepcad_blend_is_active(self):
+        """True when the preview currently shows DeepCAD-RT blended pixels."""
+        enabled_var = getattr(self, "deepcad_enabled_var", None)
+        if enabled_var is None or not enabled_var.get():
+            return False
+        return bool(self.deepcad_cache_is_current() and self.deepcad_weight() > 0.0)
+
+    def deepcad_blend_snapshot(self):
+        """Read the Tk-backed denoise toggle once on the UI thread so a worker can blend without Tk."""
+        if not self.deepcad_blend_is_active():
+            return None
+        return {
+            "weight": float(self.deepcad_weight() or 0.0),
+            "movie": getattr(self, "deepcad_denoised_movie", None),
+            "channels": tuple(getattr(self, "deepcad_denoised_channels", ()) or ()),
+        }
+
+    def blended_movie_inputs(self, movie, snapshot):
+        """Merge-view pixels for a worker, using a snapshot taken by deepcad_blend_snapshot."""
+        if snapshot is None or movie is None:
+            return movie
+        denoised = snapshot.get("movie")
+        if denoised is None or np.asarray(denoised).shape != np.asarray(movie).shape:
+            return movie
+        return core.blend_movies(movie, denoised, snapshot["weight"])
+
+    def blended_channel_inputs(self, channels, snapshot):
+        """Per-channel pixels for a worker, using a snapshot taken by deepcad_blend_snapshot."""
+        channels = tuple(channels)
+        if snapshot is None or not channels:
+            return channels
+        denoised = snapshot.get("channels") or ()
+        if len(denoised) != len(channels):
+            return channels
+        return core.blend_channel_movies(channels, denoised, snapshot["weight"])
+
+    def processing_channel_movies(self):
+        """Channels a movie operation reads next — the same pixels the preview shows.
+
+        DeepCAD-RT used to be a render-layer blend only, so every time-domain step
+        (时间 bin、滑动平均) silently re-read the raw movie and dropped the denoising.
+        """
+        return self.blended_channel_inputs(self.channel_movies(), self.deepcad_blend_snapshot())
+
+    def processing_movie(self):
+        """The merged movie a movie operation reads next, honoring the DeepCAD-RT preview."""
+        return self.blended_movie_inputs(self.state.movie, self.deepcad_blend_snapshot())
 
     def clear_deepcad_cache(self):
         self.deepcad_denoised_movie = None
@@ -3542,6 +3662,321 @@ class NewLightApp:
             return False
         return True
 
+    # ---- 有序操作缓存：跑完一步就落盘一步，界面与后续操作都以"当前步"为准 ----
+    def cache_log(self, message):
+        """Step-cache notes can be emitted from a worker thread, so route them through the UI queue."""
+        self.post_ui_callback(self.log, message)
+
+    def step_cache_root(self):
+        settings = load_user_settings() or {}
+        root = str(settings.get("step_cache_dir", "") or "").strip()
+        return Path(root) if root else None
+
+    def step_cache_entries(self):
+        return core.step_cache_entries(self.step_cache)
+
+    def current_step_entry(self):
+        entries = self.step_cache_entries()
+        if not entries:
+            return None
+        if self.step_cache_current is not None:
+            for entry in entries:
+                if int(entry.get("step", -1)) == int(self.step_cache_current):
+                    return entry
+        return entries[-1]
+
+    def setup_step_cache(self, *, source_path, channels, colors, fs, kind="载入原始数据"):
+        """Create or reuse this dataset's cache folder and record the imported data as step 0."""
+        channels = tuple(movie for movie in channels if movie is not None)
+        self.step_cache = None
+        self.step_cache_current = None
+        self.step_cache_selected = None
+        self.step_cache_error = ""
+        if not channels:
+            return None
+        cache_dir = core.step_cache_dir_for_source(source_path, root=self.step_cache_root())
+        writable, reason = core.ensure_step_cache_writable(cache_dir)
+        self.step_cache_dir = cache_dir
+        if not writable:
+            self.step_cache_error = reason
+            self.cache_log(f"操作缓存文件夹不可写，本次只在内存里处理：{cache_dir}（{reason}）")
+            return None
+        existing = core.read_step_cache(cache_dir)
+        if existing is not None and core.step_cache_entries(existing):
+            self.step_cache = existing
+            entries = core.step_cache_entries(existing)
+            self.step_cache_current = int(entries[-1].get("step", 0))
+            self.cache_log(f"沿用已有操作缓存：{cache_dir.name}，已记录 {len(entries)} 步，新步骤继续追加编号。")
+            orphans = core.prune_orphan_step_files(cache_dir, existing)
+            if orphans:
+                self.cache_log(f"已清理 {len(orphans)} 个未入库的缓存文件（中断或被丢弃的写入）：{', '.join(orphans)}")
+            return existing
+        manifest = core.init_step_cache(
+            cache_dir, source_path=source_path, fs=fs, channel_colors=colors
+        )
+        entry = core.record_step_cache(
+            cache_dir,
+            manifest,
+            step_id=core.next_step_id(manifest),
+            label=kind,
+            kind="load",
+            channels=channels,
+            colors=colors,
+            fs=fs,
+        )
+        self.step_cache = manifest
+        self.step_cache_current = int(entry["step"])
+        self.cache_log(f"操作缓存已建立：{cache_dir}")
+        self.cache_log(
+            f"第{int(entry['step']):03d}步＝{kind}：{entry['channel_count']} 通道 × "
+            f"{'x'.join(str(int(v)) for v in entry['shape'])}，{int(entry['bytes']):,} B（无损 float32 BigTIFF）"
+        )
+        return manifest
+
+    def next_cache_step_id(self):
+        """Step number and parent a cache write would claim right now, or None with no cache."""
+        if self.step_cache is None or self.step_cache_dir is None:
+            return None
+        parent = self.current_step_entry()
+        return {
+            "cache_step": core.next_step_id(self.step_cache),
+            "cache_parent": int(parent["step"]) if parent and parent.get("step") is not None else None,
+        }
+
+    def prepare_cache_step(self, label, channels, source_id=None):
+        """Reserve a step number and stream its data out. Call from the worker thread only.
+
+        Returns {} when there is no cache folder, when there is nothing to write, or when
+        `source_id` no longer identifies the displayed movie — a result that is already
+        stale must not be numbered or written.
+        """
+        if self.step_cache is None or self.step_cache_dir is None:
+            return {}
+        movies = tuple(movie for movie in channels if movie is not None)
+        if not movies:
+            return {}
+        if source_id is not None and source_id != id(self.state.movie):
+            self.cache_log(f"当前视频已在处理期间改变，本步不写入缓存：{label}")
+            return {}
+        preview = self.next_cache_step_id()
+        try:
+            files = core.save_step_channels(self.step_cache_dir, preview["cache_step"], label, movies)
+        except Exception as exc:
+            self.step_cache = None
+            self.step_cache_error = f"{type(exc).__name__}: {exc}"
+            self.cache_log(f"操作缓存写入失败，本次结果只保留在内存：{self.step_cache_error}")
+            return {}
+        return {**preview, "cache_files": files}
+
+    def queue_cache_step(self, label, channels, kind="处理", parameters=None):
+        """Persist a step whose data is already in memory (a mutation done on the UI thread).
+
+        The TIFF write is queued as its own task so it runs between the neighbouring steps
+        and never blocks Tk.
+        """
+        if self.step_cache is None or self.step_cache_dir is None:
+            return
+        movies = tuple(np.asarray(movie, dtype=np.float32) for movie in channels if movie is not None)
+        if not movies:
+            return
+
+        def worker(_cancel_event):
+            return self.prepare_cache_step(label, movies)
+
+        def finish(result):
+            self.commit_cache_step(label, result, channels=movies, kind=kind, parameters=parameters)
+
+        self.enqueue_task(f"缓存：{label}", worker, finish)
+
+    def discard_cache_step(self, result):
+        """Drop files a worker wrote for a step whose in-memory result turned out to be stale."""
+        files = tuple(result.get("cache_files", ()) or ())
+        if not files or self.step_cache_dir is None:
+            return
+        for name in files:
+            try:
+                (self.step_cache_dir / name).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def commit_cache_step(self, label, result, *, channels, kind="处理", parameters=None, workflow_step=None):
+        """Append the step record once the data files are already on disk."""
+        step_id = result.get("cache_step")
+        files = tuple(result.get("cache_files", ()) or ())
+        if self.step_cache is None or step_id is None or not files:
+            return None
+        if parameters is None:
+            parameters = result.get("cache_parameters")
+        if workflow_step is None:
+            workflow_step = result.get("cache_workflow_step")
+        try:
+            entry = core.record_step_cache(
+                self.step_cache_dir,
+                self.step_cache,
+                step_id=step_id,
+                label=label,
+                kind=kind,
+                channels=channels,
+                colors=self.channel_colors(),
+                parent=result.get("cache_parent"),
+                parameters=parameters,
+                workflow_step=workflow_step,
+                deepcad_weight=float(result.get("deepcad_weight", 0.0) or 0.0),
+                fs=float(self.state.fs or 0.0),
+                has_channels=bool(len(channels) > 1 or self.channel_movies()),
+                files=files,
+            )
+        except Exception as exc:
+            self.step_cache = None
+            self.step_cache_error = f"{type(exc).__name__}: {exc}"
+            self.log(f"操作缓存记录失败，后续步骤只保留在内存：{self.step_cache_error}")
+            return None
+        self.step_cache_current = int(entry["step"])
+        self.log(f"已缓存第{int(entry['step']):03d}步：{label} → {', '.join(entry['files'])}")
+        return entry
+
+    def step_cache_rows(self):
+        rows = []
+        current = self.step_cache_current
+        for entry in self.step_cache_entries():
+            shape = list(entry.get("shape") or ())
+            step_id = int(entry.get("step", -1))
+            weight = float(entry.get("deepcad_weight", 0.0) or 0.0)
+            label = str(entry.get("label", ""))
+            if weight > 0.0:
+                label = f"{label}（含降噪 {weight:g}）"
+            if current is not None and step_id == int(current):
+                label = f"{label} ←当前"
+            rows.append(
+                {
+                    "step": step_id,
+                    "label": label,
+                    "frames": int(entry.get("frame_count") or (shape[0] if shape else 0)),
+                    "megabytes": f"{int(entry.get('bytes', 0) or 0) / (1024 * 1024):.1f}",
+                }
+            )
+        return rows
+
+    def show_step_cache_panel(self):
+        if self.step_cache is None:
+            reason = f"（{self.step_cache_error}）" if self.step_cache_error else ""
+            self.log(f"当前没有操作缓存记录{reason}。打开视频后，每个处理步骤都会按顺序存成缓存。")
+            return
+        rows = self.step_cache_rows()
+        total = core.step_cache_total_bytes(self.step_cache_dir, self.step_cache)
+        description = (
+            f"缓存文件夹：{self.step_cache_dir}\n"
+            f"共 {len(rows)} 步，占 {total / (1024 * 1024):.1f} MB。"
+            "列表按执行顺序编号，选中某一步后可把它设为当前视频，之后的操作就从这一步接着跑。"
+        )
+        self.show_parameter_panel(
+            "操作缓存步骤",
+            [
+                {
+                    "type": "step_table",
+                    "rows": rows,
+                    "on_select": self.select_step_cache_row,
+                    "selected_index": self.step_cache_selected,
+                },
+                {"type": "action", "text": "设为当前视频", "command": self.apply_selected_step_cache},
+                {"type": "action", "text": "打开缓存文件夹", "command": self.open_step_cache_folder},
+            ],
+            description=description,
+            panel_id="step_cache",
+        )
+
+    def select_step_cache_row(self, step_id):
+        self.step_cache_selected = int(step_id)
+
+    def open_step_cache_folder(self):
+        folder = Path(self.step_cache_dir) if self.step_cache_dir else None
+        if folder is None or not folder.exists():
+            self.log("缓存文件夹还不存在。")
+            return
+        try:
+            os.startfile(str(folder))
+        except Exception as exc:
+            self.log(f"无法打开缓存文件夹：{type(exc).__name__}: {exc}")
+
+    def apply_selected_step_cache(self):
+        if self.step_cache_selected is None:
+            self.log("请先在缓存步骤列表里选中一步。")
+            return
+        self.make_step_cache_current(self.step_cache_selected)
+
+    def make_step_cache_current(self, step_id):
+        entry = next(
+            (item for item in self.step_cache_entries() if int(item.get("step", -1)) == int(step_id)),
+            None,
+        )
+        if entry is None:
+            self.log(f"找不到缓存步骤 {step_id}。")
+            return
+        has_channels = bool(entry.get("has_channels", True))
+        colors = tuple(entry.get("channel_colors") or ())
+        fs = float(entry.get("fs") or self.state.fs or 0.0)
+        projection_mode = self.projection_mode.get()
+        acceleration = self.acceleration()
+        baseline_start = int(self.state.baseline_start_frame)
+        baseline_duration = int(self.state.baseline_duration_frames)
+        invalid_start = int(self.state.invalid_start_frames)
+        invalid_end = int(getattr(self.state, "invalid_end_frames", 0))
+        label = f"切换到缓存步骤 {int(step_id):03d}：{entry.get('label', '')}"
+
+        def worker(cancel_event):
+            channels = core.load_step_channels(self.step_cache_dir, entry)
+            movie = core.two_photon_analysis_movie(channels) if has_channels else channels[0]
+            if cancel_event.is_set():
+                raise TaskCancelled()
+            baseline = core.baseline_from_frames(
+                movie, baseline_start, baseline_duration, invalid_start_frames=invalid_start
+            )
+            projection = core.compute_projection(
+                movie,
+                projection_mode,
+                acceleration=acceleration,
+                mean_start_frame=baseline_start,
+                mean_duration_frames=baseline_duration,
+                invalid_start_frames=invalid_start,
+                invalid_end_frames=invalid_end,
+            )
+            return {
+                "channels": channels if has_channels else (movie,),
+                "movie": movie,
+                "baseline": baseline,
+                "projection": projection,
+                "has_channels": has_channels,
+                "colors": colors,
+                "fs": fs,
+            }
+
+        def finish(result):
+            self.push_history(label)
+            self.state.movie = result["movie"]
+            self.state.converted_channel_movies = tuple(result["channels"]) if result["has_channels"] else ()
+            self.state.channel_colors = tuple(result["colors"]) if result["has_channels"] else ()
+            self.state.fs = result["fs"]
+            self.state.baseline_image = result["baseline"]
+            self.state.display_image = result["projection"]
+            self.state.dff_movie = None
+            self.state.traces = None
+            self.display_source = ("projection", projection_mode)
+            self._converted_frame_cache = (None, None, None)
+            self._converted_projection_cache = {}
+            self.clear_deepcad_cache()
+            self.mark_movie_changed()
+            self.step_cache_current = int(step_id)
+            self.step_cache_selected = int(step_id)
+            self.update_frame_controls()
+            self.update_channel_color_buttons()
+            self.redraw(preserve_view=False)
+            self.log(
+                f"{label} 完成：当前数据 {result['movie'].shape}，"
+                f"后续操作将接着这一步（缓存共 {len(self.step_cache_entries())} 步）。"
+            )
+
+        self.enqueue_task(label, worker, finish)
+
     def push_history(self, label, include_rois=False):
         if self.state.movie is not None:
             channel_snapshot = tuple(np.asarray(movie).copy() for movie in self.state.converted_channel_movies)
@@ -3744,6 +4179,8 @@ class NewLightApp:
         self.queue_movie_view_refresh("刷新撤销后预览")
         self.refresh_roi_list_if_visible()
         self.log(f"已撤销：{label}")
+        if self.step_cache is not None:
+            self.log("撤销只回到内存快照；缓存文件夹仍保留全部步骤，可在“缓存步骤”里选中任意一步设为当前。")
 
     def reset_loaded_movie_view(self, fs, preserve_view=False):
         self.clear_channel_render_cache()
@@ -3786,6 +4223,10 @@ class NewLightApp:
                 self.log(f"新增通道帧率为 {float(fs):.3g} Hz；当前视频帧率仍为 {self.state.fs:.3g} Hz。")
             self.reset_loaded_movie_view(self.state.fs, preserve_view=False)
             self.log(f"已从 {source_label} 添加 {len(new_movies)} 个通道；当前通道数={len(combined)}。")
+            self.queue_cache_step(
+                f"新增{len(new_movies)}个通道", combined, kind="通道",
+                parameters={"source": str(source_label), "channel_count": len(combined)},
+            )
             return
         self.release_movie_resources()
         self.state = core.AnalysisState(
@@ -3862,6 +4303,16 @@ class NewLightApp:
             self.mark_movie_changed()
             self.reset_loaded_movie_view(fs, preserve_view=False)
             self.log(f"已载入 {Path(path).name}：{movie.shape}，帧率={fs:.3g} Hz，导入位深={import_depth}")
+            self.run_worker(
+                "建立操作缓存",
+                lambda: self.setup_step_cache(
+                    source_path=path,
+                    channels=tuple(self.channel_movies()) or (movie,),
+                    colors=self.channel_colors(),
+                    fs=fs,
+                ),
+                None,
+            )
             self.task_controller.reset_history_for_new_dataset()
             self.render_task_flow(force=True)
 
@@ -3916,6 +4367,16 @@ class NewLightApp:
             f"已转换 {result.source_folder.name}：{result.frames} 帧，"
             f"{result.protocol.width}x{result.protocol.height}，{result.fs:.3g} Hz，通道={channels}。"
             "默认以灰度显示和保存；可在“视图”的通道色块中选择伪彩。"
+        )
+        self.run_worker(
+            "建立操作缓存",
+            lambda: self.setup_step_cache(
+                source_path=str(result.source_folder),
+                channels=tuple(self.channel_movies()),
+                colors=self.channel_colors(),
+                fs=result.fs,
+            ),
+            None,
         )
         if getattr(result, "interlacing_search_range", 0):
             self.log(
@@ -5543,10 +6004,13 @@ class NewLightApp:
             invalid_start_frames = int(protocol["invalid_start_frames"])
             projection_mode = self.projection_mode.get()
             acceleration = self.acceleration()
+            deepcad_snapshot = self.deepcad_blend_snapshot()
 
             def worker(cancel_event):
                 source_id = id(self.state.movie)
-                channel_sources = tuple(self.channel_movies())
+                deepcad_weight_used = float(deepcad_snapshot["weight"]) if deepcad_snapshot else 0.0
+                channel_sources = tuple(
+                    self.blended_channel_inputs(self.channel_movies(), deepcad_snapshot))
                 if channel_sources:
                     processed_channels = []
                     for source in channel_sources:
@@ -5556,7 +6020,13 @@ class NewLightApp:
                     processed_movie = core.two_photon_analysis_movie(tuple(processed_channels))
                 else:
                     processed_channels = ()
-                    processed_movie = func(np.asarray(self.state.movie, dtype=np.float32).copy())
+                    blended = self.blended_movie_inputs(self.state.movie, deepcad_snapshot)
+                    processed_movie = func(np.asarray(blended, dtype=np.float32).copy())
+                if cancel_event.is_set():
+                    raise TaskCancelled()
+                cache_meta = self.prepare_cache_step(
+                    label, tuple(processed_channels) or (processed_movie,), source_id=source_id
+                )
                 if cancel_event.is_set():
                     raise TaskCancelled()
                 baseline = core.baseline_from_frames(
@@ -5579,10 +6049,13 @@ class NewLightApp:
                     "channels": tuple(processed_channels),
                     "baseline": baseline,
                     "projection": projection,
+                    "deepcad_weight": deepcad_weight_used,
+                    **cache_meta,
                 }
 
             def finish(result):
                 if result["source_id"] != id(self.state.movie):
+                    self.discard_cache_step(result)
                     self.log(f"已忽略过期的处理结果：{label}")
                     return
                 self.push_history(label)
@@ -5605,6 +6078,17 @@ class NewLightApp:
                 self.update_frame_controls()
                 self.update_channel_color_buttons()
                 self.redraw(preserve_view=False)
+                if result.get("deepcad_weight"):
+                    self.log(
+                        f"输入为 DeepCAD-RT 混合像素（权重 {result['deepcad_weight']:g}），降噪已并入本步结果。"
+                    )
+                self.commit_cache_step(
+                    label,
+                    result,
+                    channels=tuple(result["channels"]) or (result["movie"],),
+                    parameters=(workflow_step or {}).get("parameters"),
+                    workflow_step=workflow_step,
+                )
                 self.log(f"处理完成：{label}")
                 if on_complete is not None:
                     on_complete()
@@ -5889,6 +6373,10 @@ class NewLightApp:
                         cropped_metadata.append(dict(roi_metadata[index]) if index < len(roi_metadata) else {})
                 if cancel_event.is_set():
                     raise TaskCancelled()
+                cache_meta = self.prepare_cache_step(
+                    "自动裁剪无效边缘", tuple(channels) or (movie,), source_id=source_id)
+                if cancel_event.is_set():
+                    raise TaskCancelled()
                 baseline = core.baseline_from_frames(
                     movie,
                     baseline_start,
@@ -5914,18 +6402,22 @@ class NewLightApp:
                     "baseline": baseline,
                     "projection": projection,
                     "removed_rois": len(roi_sources) - len(cropped_rois),
+                    **cache_meta,
                 }
 
             def finish(result):
                 if confirmation_token != self.auto_crop_confirmation_token:
+                    self.discard_cache_step(result)
                     return
                 self.auto_crop_confirmation_pending = False
                 if result["source_id"] != id(self.state.movie):
+                    self.discard_cache_step(result)
                     if self.active_parameter_panel_id == "auto_crop_edges":
                         self.set_parameter_feedback("当前视频已变化，已忽略过期的裁剪结果。", error=True)
                     self.log("当前视频已变化，已忽略过期的自动裁剪结果。")
                     return
                 if result["roi_revision"] != self.state.roi_revision:
+                    self.discard_cache_step(result)
                     if self.active_parameter_panel_id == "auto_crop_edges":
                         self.set_parameter_feedback("ROI 已在等待期间变化，已忽略过期的裁剪结果。", error=True)
                     self.log("ROI 已在等待期间变化，已忽略过期的自动裁剪结果。")
@@ -5964,6 +6456,11 @@ class NewLightApp:
                 self.log(
                     f"自动裁剪无效边缘完成：{width} x {height} -> "
                     f"{result['movie'].shape[2]} x {result['movie'].shape[1]} px{roi_note}。"
+                )
+                self.commit_cache_step(
+                    "自动裁剪无效边缘", result,
+                    channels=tuple(result["channels"]) or (result["movie"],),
+                    parameters={"bounds": [int(v) for v in bounds]},
                 )
 
             def fail(exc):
@@ -6200,11 +6697,12 @@ class NewLightApp:
             invalid_start_frames = int(self.state.invalid_start_frames)
             projection_mode = self.projection_mode.get()
             acceleration = self.acceleration()
+            deepcad_snapshot = self.deepcad_blend_snapshot()
 
             def worker(cancel_event):
                 source_id = id(self.state.movie)
-                sources = tuple(self.channel_movies())
-                source_movie = sources[0] if sources else self.state.movie
+                sources = tuple(self.blended_channel_inputs(self.channel_movies(), deepcad_snapshot))
+                source_movie = sources[0] if sources else self.blended_movie_inputs(self.state.movie, deepcad_snapshot)
                 shift = core.estimate_interlacing_shift_from_movie(source_movie, search_range=search_range, row_parity=row_parity)
                 if cancel_event.is_set():
                     raise TaskCancelled()
@@ -6218,15 +6716,19 @@ class NewLightApp:
                 else:
                     processed_channels = ()
                     processed_movie = core.apply_interlacing_shift_movie(
-                        np.asarray(self.state.movie, dtype=np.float32).copy(), shift, row_parity=row_parity
+                        np.asarray(source_movie, dtype=np.float32).copy(), shift, row_parity=row_parity
                     )
                 if cancel_event.is_set():
                     raise TaskCancelled()
+                cache_meta = self.prepare_cache_step(
+                    "图像行偏移校正", tuple(processed_channels) or (processed_movie,), source_id=source_id
+                )
                 return {
                     "source_id": source_id,
                     "shift": int(shift),
                     "movie": processed_movie,
                     "channels": processed_channels,
+                    "deepcad_weight": float(deepcad_snapshot["weight"]) if deepcad_snapshot else 0.0,
                     "baseline": core.baseline_from_frames(
                         processed_movie,
                         baseline_start,
@@ -6241,10 +6743,12 @@ class NewLightApp:
                         mean_duration_frames=baseline_duration,
                         invalid_start_frames=invalid_start_frames,
                     ),
+                    **cache_meta,
                 }
 
             def finish(result):
                 if result["source_id"] != id(self.state.movie):
+                    self.discard_cache_step(result)
                     self.log("已忽略过期的图像行偏移校正结果。")
                     return
                 if result["shift"] == 0:
@@ -6268,6 +6772,17 @@ class NewLightApp:
                 row_name = "奇数行" if row_parity == "odd" else "偶数行"
                 channel_note = "，已应用于全部通道" if result["channels"] else ""
                 self.log(f"图像行偏移校正：估计偏移={result['shift']} px，移动{row_name}{channel_note}。")
+                if result.get("deepcad_weight"):
+                    self.log(
+                        f"输入为 DeepCAD-RT 混合像素（权重 {result['deepcad_weight']:g}），降噪已并入本步结果。"
+                    )
+                self.commit_cache_step(
+                    "图像行偏移校正", result,
+                    channels=tuple(result["channels"]) or (result["movie"],),
+                    parameters={"shift_px": int(result["shift"]), "row_parity": row_parity,
+                                "search_range": int(search_range)},
+                    workflow_step=workflow_step,
+                )
 
             return self.enqueue_task(
                 "图像行偏移校正",
@@ -6333,27 +6848,32 @@ class NewLightApp:
         projection_mode = self.projection_mode.get()
         acceleration = self.acceleration()
         fs = float(self.state.fs)
+        deepcad_snapshot = self.deepcad_blend_snapshot()
 
         def worker(cancel_event):
             source_id = id(self.state.movie)
-            source_movie = np.asarray(self.state.movie, dtype=np.float32)
-            mask, _vesselness = core.detect_vessels(source_movie, fs, threshold)
+            source_movie = self.blended_movie_inputs(self.state.movie, deepcad_snapshot)
+            mask, _vesselness = core.detect_vessels(np.asarray(source_movie, dtype=np.float32), fs, threshold)
             if cancel_event.is_set():
                 raise TaskCancelled()
-            sources = tuple(self.channel_movies())
+            sources = tuple(self.blended_channel_inputs(self.channel_movies(), deepcad_snapshot))
             if sources:
                 channels = tuple(core.suppress_vessels(np.asarray(movie, dtype=np.float32).copy(), mask) for movie in sources)
                 processed = core.two_photon_analysis_movie(channels)
             else:
                 channels = ()
-                processed = core.suppress_vessels(source_movie.copy(), mask)
+                processed = core.suppress_vessels(np.asarray(source_movie, dtype=np.float32).copy(), mask)
             if cancel_event.is_set():
                 raise TaskCancelled()
+            cache_meta = self.prepare_cache_step(
+                label, tuple(channels) or (processed,), source_id=source_id
+            )
             return {
                 "source_id": source_id,
                 "mask": mask,
                 "movie": processed,
                 "channels": channels,
+                "deepcad_weight": float(deepcad_snapshot["weight"]) if deepcad_snapshot else 0.0,
                 "baseline": core.baseline_from_frames(
                     processed,
                     baseline_start,
@@ -6368,10 +6888,12 @@ class NewLightApp:
                     mean_duration_frames=baseline_duration,
                     invalid_start_frames=invalid_start_frames,
                 ),
+                **cache_meta,
             }
 
         def finish(result):
             if result["source_id"] != id(self.state.movie):
+                self.discard_cache_step(result)
                 self.log(f"已忽略过期的处理结果：{label}")
                 return
             self.push_history(label)
@@ -6391,6 +6913,16 @@ class NewLightApp:
             self.update_channel_color_buttons()
             self.redraw(preserve_view=False)
             self.log(f"处理完成：{label}")
+            if result.get("deepcad_weight"):
+                self.log(
+                    f"输入为 DeepCAD-RT 混合像素（权重 {result['deepcad_weight']:g}），降噪已并入本步结果。"
+                )
+            self.commit_cache_step(
+                label, result,
+                channels=tuple(result["channels"]) or (result["movie"],),
+                parameters={"threshold": float(threshold)},
+                workflow_step=workflow_step,
+            )
 
         return self.enqueue_task(
             label,
@@ -8195,15 +8727,29 @@ class NewLightApp:
             )
             if cancel_event.is_set():
                 raise TaskCancelled()
-            return source_id, result
+            cache_meta = self.prepare_cache_step(
+                MODEL_NAMES["caiman"], (result[0],), source_id=source_id)
+            if cache_meta:
+                cache_meta["cache_parameters"] = {
+                    "mode": str(mode),
+                    "max_shift": int(max_shift),
+                    "stride": int(stride),
+                    "overlap": int(overlap),
+                    "max_deviation": float(max_deviation),
+                }
+                cache_meta["cache_workflow_step"] = workflow_step
+            if cancel_event.is_set():
+                raise TaskCancelled()
+            return source_id, result, cache_meta
 
         def finish(payload):
-            source_id, result = payload
+            source_id, result, cache_meta = payload
             if source_id != id(self.state.movie):
+                self.discard_cache_step(cache_meta)
                 self.log("已忽略过期的 CaImAn 运动矫正结果。")
                 return
             self.push_history(MODEL_NAMES["caiman"])
-            self._finish_caiman_motion(result, previous_source=previous_source)
+            self._finish_caiman_motion(result, previous_source=previous_source, cache_meta=cache_meta)
 
         return self.enqueue_task(
             MODEL_NAMES["caiman"],
@@ -8214,7 +8760,7 @@ class NewLightApp:
             workflow_is_last=workflow_is_last,
         )
 
-    def _finish_caiman_motion(self, result, previous_source=("projection", "mean")):
+    def _finish_caiman_motion(self, result, previous_source=("projection", "mean"), cache_meta=None):
         movie, log, preview_path = result
         self.state.movie = movie
         self.mark_movie_changed()
@@ -8236,6 +8782,8 @@ class NewLightApp:
         self.queue_movie_view_refresh("生成 CaImAn 结果预览")
         self.log("CaImAn 结果已载入当前临时预览；请使用“保存当前视频”永久保存。")
         self.log(f"CaImAn 临时预览文件：{preview_path}")
+        if cache_meta:
+            self.commit_cache_step(MODEL_NAMES["caiman"], cache_meta, channels=(movie,))
         log = clean_backend_log(log)
         if log:
             self.log(log[-800:])

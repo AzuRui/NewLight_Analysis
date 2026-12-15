@@ -12,6 +12,7 @@ import tempfile
 import threading
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 import cv2
@@ -1319,6 +1320,285 @@ def save_movie(
         save_movie_avi(movie, path, fs=fs, display_limits=display_limits, brightness=brightness, contrast=contrast)
         return
     raise ValueError(f"不支持的视频输出类型：{ext}。请使用 .tif、.tiff 或 .avi")
+
+
+# ---------------------------------------------------------------------------
+# 有序操作缓存 (step cache)
+#
+# 每一次改变视频数据的操作，都按执行顺序写成缓存文件夹里的一个编号文件；显示与
+# 后续操作都以"最后一个缓存步骤"作为当前数据。缓存必须无损，否则后一步算的是
+# 重解码出来的近似像素。实测（example/20260924_A09.avi -> 1500x1024x1024 float32，
+# 6,291,456,000 B，见 step_cache_format/probe.log）：
+#   MJPG AVI     有损（tests/test_neuroalign_current_movie.py:156-180 断言平均误差 < 3.0）
+#   float32 TIFF 无压缩 6,291,870,124 B  写 4.14s  读 2.77s  逐位还原
+#   float32 TIFF zlib   941,075,594 B (0.150x)  写 4.30s  读 0.92s  逐位还原
+# 压缩 TIFF 必须 bigtiff=True：实测不加大 TIFF 在 >4 GB 时抛
+# struct.error: argument out of range（只在带小数的降噪结果上复现，整数帧能侥幸写完）。
+# ---------------------------------------------------------------------------
+
+STEP_CACHE_FORMAT = "newlight_step_cache"
+STEP_CACHE_VERSION = 1
+STEP_CACHE_DIR_SUFFIX = "_NewLight缓存"
+STEP_CACHE_MANIFEST_NAME = "steps.json"
+STEP_CACHE_COMPRESSION = "zlib"
+STEP_CACHE_UNSAFE_CHARS = re.compile(r'[\\/:*?"<>|\s]+')
+
+
+def _now_stamp() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def sanitize_step_label(label, fallback: str = "步骤") -> str:
+    """Make a step label safe to embed in a file name."""
+    text = STEP_CACHE_UNSAFE_CHARS.sub("_", str(label or "").strip()).strip("._")
+    return text[:64] or fallback
+
+
+def step_cache_dir_for_source(source_path, root=None) -> Path:
+    """Dedicated cache folder for one source movie, stored next to the data by default."""
+    source = Path(source_path) if source_path else None
+    stem = source.stem if source is not None and str(source) not in {"", "."} else "newlight"
+    name = f"{stem}{STEP_CACHE_DIR_SUFFIX}"
+    base = Path(root) if root else (source.parent if source is not None else Path.cwd())
+    return base / name
+
+
+def step_artifact_name(step_id: int, label: str, channel_index: int, channel_count: int) -> str:
+    stem = f"step_{int(step_id):03d}_{sanitize_step_label(label)}"
+    if int(channel_count) > 1:
+        stem += f"_ch{int(channel_index)}"
+    return f"{stem}.tif"
+
+
+def save_step_channels(cache_dir, step_id: int, label: str, channels) -> list[str]:
+    """Write each channel of one step as a lossless float32 BigTIFF; return file names."""
+    movies = [np.asarray(movie, dtype=np.float32) for movie in channels if movie is not None]
+    if not movies:
+        raise ValueError("缓存步骤至少需要一个通道视频")
+    folder = Path(cache_dir)
+    folder.mkdir(parents=True, exist_ok=True)
+    names: list[str] = []
+    for index, movie in enumerate(movies, start=1):
+        name = step_artifact_name(step_id, label, index, len(movies))
+        tifffile.imwrite(
+            str(folder / name),
+            movie,
+            photometric="minisblack",
+            bigtiff=True,
+            compression=STEP_CACHE_COMPRESSION,
+            metadata=None,
+        )
+        names.append(name)
+    return names
+
+
+def load_step_channels(cache_dir, entry) -> tuple[np.ndarray, ...]:
+    """Reload a cached step byte-exactly as float32 channels."""
+    files = tuple(entry.get("files", ()) or ())
+    if not files:
+        raise ValueError(f"缓存步骤 {entry.get('step')} 没有数据文件")
+    folder = Path(cache_dir)
+    movies: list[np.ndarray] = []
+    for name in files:
+        path = folder / name
+        if not path.exists():
+            raise FileNotFoundError(f"缓存文件缺失：{path}")
+        arr = np.asarray(tifffile.imread(str(path)), dtype=np.float32)
+        if arr.ndim == 2:
+            arr = arr[None, :, :]
+        movies.append(arr)
+    return tuple(movies)
+
+
+def write_step_cache_manifest(cache_dir, manifest: dict) -> None:
+    """Persist the ordered step record; a half-written manifest must never replace a good one."""
+    folder = Path(cache_dir)
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / STEP_CACHE_MANIFEST_NAME
+    temp = folder / f"{STEP_CACHE_MANIFEST_NAME}.tmp"
+    with open(temp, "w", encoding="utf-8") as handle:
+        json.dump(manifest, handle, ensure_ascii=False, indent=2)
+    os.replace(temp, target)
+
+
+def read_step_cache(cache_dir) -> dict | None:
+    """Load a valid step-cache manifest, or None when the folder is absent or foreign."""
+    if not cache_dir:
+        return None
+    target = Path(cache_dir) / STEP_CACHE_MANIFEST_NAME
+    if not target.exists():
+        return None
+    try:
+        with open(target, "r", encoding="utf-8") as handle:
+            manifest = json.load(handle)
+    except Exception:
+        return None
+    if not isinstance(manifest, dict) or manifest.get("format") != STEP_CACHE_FORMAT:
+        return None
+    if not isinstance(manifest.get("steps"), list):
+        return None
+    manifest["cache_dir"] = str(Path(cache_dir))
+    return manifest
+
+
+def init_step_cache(cache_dir, *, source_path: str = "", fs: float = 0.0, channel_colors=()) -> dict:
+    manifest = {
+        "format": STEP_CACHE_FORMAT,
+        "version": STEP_CACHE_VERSION,
+        "created_at": _now_stamp(),
+        "source_path": str(source_path or ""),
+        "fs": float(fs or 0.0),
+        "channel_colors": [str(color) for color in tuple(channel_colors or ())],
+        "steps": [],
+    }
+    write_step_cache_manifest(cache_dir, manifest)
+    manifest["cache_dir"] = str(Path(cache_dir))
+    return manifest
+
+
+def step_cache_entries(manifest) -> list[dict]:
+    if not isinstance(manifest, dict):
+        return []
+    return [entry for entry in manifest.get("steps", []) if isinstance(entry, dict)]
+
+
+def latest_step_entry(manifest):
+    entries = step_cache_entries(manifest)
+    return entries[-1] if entries else None
+
+
+def next_step_id(manifest) -> int:
+    entries = step_cache_entries(manifest)
+    return max((int(entry.get("step", 0)) for entry in entries), default=-1) + 1
+
+
+def append_step_entry(cache_dir, manifest, entry: dict) -> dict:
+    """Append one ordered step to the manifest and flush it to disk."""
+    if not isinstance(manifest, dict):
+        raise ValueError("缓存记录未初始化")
+    steps = manifest.setdefault("steps", [])
+    existing = {int(item.get("step", -1)) for item in steps if isinstance(item, dict)}
+    step_id = int(entry.get("step", -1))
+    if step_id in existing:
+        raise ValueError(f"缓存步骤编号重复：{step_id}")
+    entry["created_at"] = entry.get("created_at") or _now_stamp()
+    steps.append(entry)
+    steps.sort(key=lambda item: int(item.get("step", 0)))
+    manifest["updated_at"] = _now_stamp()
+    if entry.get("channel_colors"):
+        manifest["channel_colors"] = list(entry["channel_colors"])
+    write_step_cache_manifest(cache_dir, manifest)
+    return entry
+
+
+def record_step_cache(
+    cache_dir,
+    manifest,
+    *,
+    step_id: int,
+    label: str,
+    kind: str,
+    channels,
+    colors=(),
+    parent=None,
+    parameters=None,
+    workflow_step=None,
+    deepcad_weight: float = 0.0,
+    fs: float = 0.0,
+    has_channels: bool = True,
+    files=None,
+):
+    """Write one ordered step (data + record) into the cache folder.
+
+    Pass ``files`` when the data was already streamed (the GUI writes inside the worker
+    thread so a 6 GB step never blocks the interface) — then only the record is appended.
+    """
+    movies = [np.asarray(movie, dtype=np.float32) for movie in channels if movie is not None]
+    if not movies and not files:
+        raise ValueError("缓存步骤至少需要一个通道视频")
+    names = list(files) if files else save_step_channels(cache_dir, step_id, label, movies)
+    folder = Path(cache_dir)
+    shape = list(movies[0].shape) if movies else []
+    channel_count = len(movies) if movies else len(names)
+    entry = {
+        "step": int(step_id),
+        "label": str(label),
+        "kind": str(kind),
+        "parent": None if parent is None else int(parent),
+        "files": names,
+        "shape": shape,
+        "dtype": "float32",
+        "frame_count": int(shape[0]) if len(shape) == 3 else 0,
+        "channel_count": channel_count,
+        "channel_colors": [str(color) for color in tuple(colors or ())],
+        "has_channels": bool(has_channels),
+        "parameters": dict(parameters or {}),
+        "workflow_step": dict(workflow_step) if workflow_step else None,
+        "deepcad_weight": float(deepcad_weight or 0.0),
+        "fs": float(fs or 0.0),
+        "bytes": sum(int((folder / name).stat().st_size) for name in names if (folder / name).exists()),
+    }
+    append_step_entry(cache_dir, manifest, entry)
+    return entry
+
+
+def step_cache_total_bytes(cache_dir, manifest) -> int:
+    folder = Path(cache_dir)
+    total = 0
+    for entry in step_cache_entries(manifest):
+        for name in entry.get("files", ()) or ():
+            try:
+                total += (folder / name).stat().st_size
+            except OSError:
+                continue
+    return total
+
+
+def referenced_step_files(manifest) -> set[str]:
+    """Every artifact name the manifest actually points at."""
+    names = set()
+    for entry in step_cache_entries(manifest):
+        for name in entry.get("files", ()) or ():
+            names.add(str(name))
+    return names
+
+
+def prune_orphan_step_files(cache_dir, manifest) -> list[str]:
+    """Delete step TIFFs no manifest entry references — an interrupted or discarded write.
+
+    A worker streams its pixels out *before* the app knows the result still applies (the task
+    can be cancelled, or the movie can change while it runs), so orphan bytes are expected.
+    The manifest is the source of truth, so the folder is swept when a session resumes it.
+    """
+    folder = Path(cache_dir)
+    keep = referenced_step_files(manifest)
+    removed = []
+    try:
+        candidates = list(folder.glob("step_*.tif"))
+    except OSError:
+        return removed
+    for path in candidates:
+        if path.name in keep:
+            continue
+        try:
+            path.unlink()
+        except OSError:
+            continue
+        removed.append(path.name)
+    return removed
+
+
+def ensure_step_cache_writable(cache_dir) -> tuple[bool, str]:
+    """A read-only data folder must degrade to RAM-only work, not break the app."""
+    try:
+        folder = Path(cache_dir)
+        folder.mkdir(parents=True, exist_ok=True)
+        probe = folder / ".newlight_write_probe"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+        return True, ""
+    except Exception as exc:
+        return False, f"{type(exc).__name__}: {exc}"
 
 
 def ensure_deepcadrt_model_available(model: str | None = None) -> str:
