@@ -2368,10 +2368,21 @@
   bin 边界换算的枚举用例、协议换算、两条面板分派、`apply_movie_operation` 真的用换算后的窗口算基线、
   `apply_protocol_values` 写回面板、工作流往返）；`tests/test_chinese_localization.py` 面板计数 12→14 并断言
   两条新说明里的关键句；`tests/test_workflow_gui.py::ACTION_VALUES` 补两项，使白名单里每个函数都被参数捕获测试覆盖。
-  **回归**：离线全套 `1 failed, 442 passed, 2 skipped, 15 subtests passed in 21.26s`；两个 skip 是 Tk 缺
-  `text.tcl`（`test_auto_crop_gui.py` 等既有环境条目），唯一失败仍是
+  **回归**：同一解释器（`newlight_cpu`）跑了两次，第一次 `1 failed, 442 passed, 2 skipped, 15 subtests
+  passed in 21.26s`，第二次 `1 failed, 444 passed, 15 subtests passed in 22.64s`；差的那 2 项全来自
+  `tests/test_auto_crop_gui.py`，它的 `setUp` 在 Tk 建不出窗口时 `skipTest`，本机 tcl 库残缺
+  （单独跑该文件报 `Tk is unavailable: couldn't read file
+  "C:/Users/Azu/.conda/envs/newlight_cpu/Library/lib/tcl8.6/auto.tcl": no such file or directory`，
+  同一次跑出 `3 passed, 1 skipped`），所以 skip 条数在 0～2 之间浮动，属既有环境条目、不由本轮引入。
+  唯一失败仍是
   `tests/test_caiman_headless.py::test_caiman_version_uses_bundled_release_without_git_or_package_directory`
   在 `newlight_cpu` 里 `ModuleNotFoundError: No module named 'torch'`，与本轮无关。
   **待办**：装机版还看不到这两个按钮——核心要第 8 次 PyInstaller 重建并替换安装包资产；上一轮那个
   "`check_backends.bat` 下载 GPU 扩展时 SSL EOF 直接退出，是否把 `_download_to` 加固成重试+Range 续传+
   api.github.com 资产端点回退"的问题还没定，若要修建议并进同一次重建，免得连着换两次安装包。
+  **推送**：`48728a9` 第一次 `git push origin HEAD:codex/unified-gpu-addon` 报
+  `Failed to connect to github.com port 443 after 21112 ms`，同一时刻 `curl https://github.com` 返回 000
+  而 `api.github.com` 返回 200，`netstat` 里 7890/7897 都没监听、注册表 `ProxyEnable=0x0`；
+  第二次直连重试即成功（`5eac85b..48728a9`），`git ls-remote` 回读
+  `48728a9ba88bc79c16b6b948098efdc2f36bb80b` 与本地 HEAD 一致——又一次是 github.com 与 api.github.com
+  分裂，先重试而不是急着找代理端口。
