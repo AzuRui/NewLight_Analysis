@@ -4007,6 +4007,27 @@ class NewLightApp:
         except Exception as exc:
             messagebox.showerror("应用实验协议失败", str(exc))
 
+    def apply_protocol_values(self, protocol):
+        """Write remapped frame-based protocol entries back to the panel and state.
+
+        Time-axis operations such as the temporal Bin mean change the frame
+        numbering, so the protocol variables have to follow the new movie or the
+        next manual analysis would read stale frame indices.
+        """
+        self.fs_var.set(f"{float(protocol['fs']):.6g}")
+        self.invalid_start_frames_var.set(str(int(protocol["invalid_start_frames"])))
+        self.invalid_end_frames_var.set(str(int(protocol["invalid_end_frames"])))
+        self.baseline_start_var.set(str(int(protocol["baseline_start_frame"])))
+        self.baseline_duration_var.set(str(int(protocol["baseline_duration_frames"])))
+        self.state.fs = float(protocol["fs"])
+        self.state.invalid_start_frames = int(protocol["invalid_start_frames"])
+        self.state.invalid_end_frames = int(protocol["invalid_end_frames"])
+        self.state.baseline_start_frame = int(protocol["baseline_start_frame"])
+        self.state.baseline_duration_frames = int(protocol["baseline_duration_frames"])
+        self.state.trigger_frames = np.asarray(protocol.get("trigger_frames", []), dtype=int).reshape(-1)
+        if protocol.get("current_frame") is not None:
+            self.current_frame.set(int(protocol["current_frame"]))
+
     def detect_triggers(self):
         if not self.require_movie():
             return
@@ -5452,14 +5473,28 @@ class NewLightApp:
         workflow_step=None,
         workflow_run_id=None,
         workflow_is_last=False,
+        protocol_adapter=None,
     ):
         if not self.require_movie():
             return
         try:
             self.apply_protocol(update_baseline=False)
-            baseline_start = int(self.state.baseline_start_frame)
-            baseline_duration = int(self.state.baseline_duration_frames)
-            invalid_start_frames = int(self.state.invalid_start_frames)
+            protocol = {
+                "frame_count": int(self.state.movie.shape[0]),
+                "fs": float(self.state.fs),
+                "invalid_start_frames": int(self.state.invalid_start_frames),
+                "invalid_end_frames": int(getattr(self.state, "invalid_end_frames", 0)),
+                "baseline_start_frame": int(self.state.baseline_start_frame),
+                "baseline_duration_frames": int(self.state.baseline_duration_frames),
+                "current_frame": int(self.current_frame.get()),
+                "trigger_frames": np.asarray(self.state.trigger_frames, dtype=int).reshape(-1).copy(),
+            }
+            protocol_notes = []
+            if protocol_adapter is not None:
+                protocol, protocol_notes = protocol_adapter(protocol)
+            baseline_start = int(protocol["baseline_start_frame"])
+            baseline_duration = int(protocol["baseline_duration_frames"])
+            invalid_start_frames = int(protocol["invalid_start_frames"])
             projection_mode = self.projection_mode.get()
             acceleration = self.acceleration()
 
@@ -5507,6 +5542,10 @@ class NewLightApp:
                 self.push_history(label)
                 self.state.movie = result["movie"]
                 self.mark_movie_changed()
+                if protocol_adapter is not None:
+                    for note in protocol_notes:
+                        self.log(note)
+                    self.apply_protocol_values(protocol)
                 if result["channels"]:
                     self.state.converted_channel_movies = result["channels"]
                     self._converted_frame_cache = (None, None, None)
@@ -6023,6 +6062,21 @@ class NewLightApp:
                 return self.apply_movie_operation(
                     label,
                     lambda m: core.median_filter_movie(m, size),
+                    **workflow_options,
+                )
+            if action_id == "temporal_bin_mean":
+                bin_frames = max(2, self._param_int(values, "bin_frames", 4, min_value=1))
+                return self.apply_movie_operation(
+                    label,
+                    lambda m: core.temporal_bin_mean_movie(m, bin_frames),
+                    protocol_adapter=lambda protocol: core.remap_protocol_for_time_bin(protocol, bin_frames),
+                    **workflow_options,
+                )
+            if action_id == "frame_moving_average":
+                window = self._param_int(values, "window", 5, min_value=1)
+                return self.apply_movie_operation(
+                    label,
+                    lambda m: core.frame_moving_average_movie(m, window),
                     **workflow_options,
                 )
             if action_id == "background_subtract":

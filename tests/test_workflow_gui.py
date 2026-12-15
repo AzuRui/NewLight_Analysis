@@ -19,6 +19,8 @@ ACTION_VALUES = {
     "image_shift": {"range": "8", "row_parity": "odd"},
     "gaussian_smooth": {"sigma": "1.2"},
     "median_filter": {"size": "3"},
+    "temporal_bin_mean": {"bin_frames": "4"},
+    "frame_moving_average": {"window": "5"},
     "background_subtract": {"sigma": "20"},
     "bleach_correction": {},
     "enhance_contrast": {"clip_limit": "0.02"},

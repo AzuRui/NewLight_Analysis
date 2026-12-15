@@ -30,13 +30,27 @@ class ChineseLocalizationTests(unittest.TestCase):
         import ui_text_zh as zh
 
         labels = [spec["label"] for spec in zh.PREPROCESS_PANEL_SPECS.values()]
-        self.assertEqual(len(labels), 12)
+        self.assertEqual(len(labels), 14)
         self.assertEqual(len(labels), len(set(labels)))
         self.assertIn("自动裁剪无效边缘", labels)
         self.assertIn("显示调节", labels)
+        self.assertIn("时间 Bin 均值", labels)
+        self.assertIn("时间滑动平均", labels)
         self.assertTrue(
             all(any("\u4e00" <= char <= "\u9fff" for char in label) for label in labels)
         )
+
+    def test_time_mean_panels_state_the_frame_axis_contract(self):
+        import ui_text_zh as zh
+
+        binned = zh.PREPROCESS_PANEL_SPECS["temporal_bin_mean"]
+        self.assertEqual(binned["fields"][0][0], "bin_frames")
+        self.assertIn("图像宽高与像素网格完全不变", binned["description"])
+        self.assertIn("无效帧范围、基线窗口和刺激触发帧", binned["description"])
+        smoothed = zh.PREPROCESS_PANEL_SPECS["frame_moving_average"]
+        self.assertEqual(smoothed["fields"][0][0], "window")
+        self.assertIn("帧数、帧率和图像尺寸都不变", smoothed["description"])
+        self.assertIn("不会产生偏暗的边缘帧", smoothed["description"])
 
     def test_preprocess_buttons_route_by_internal_action_id(self):
         source = Path("NewLight_Analysis.py").read_text(encoding="utf-8")
@@ -47,6 +61,8 @@ class ChineseLocalizationTests(unittest.TestCase):
         )
         self.assertIn('if action_id == "caiman_motion"', source)
         self.assertIn('if action_id == "builtin_rigid_motion"', source)
+        self.assertIn('if action_id == "temporal_bin_mean"', source)
+        self.assertIn('if action_id == "frame_moving_average"', source)
 
     def test_parameter_choice_display_is_mapped_back_to_internal_value(self):
         source = Path("NewLight_Analysis.py").read_text(encoding="utf-8")

@@ -1892,6 +1892,188 @@ def median_filter_movie(movie: np.ndarray, size: int) -> np.ndarray:
     return out
 
 
+def temporal_bin_mean_movie(movie: np.ndarray, bin_frames: int = 2) -> np.ndarray:
+    """Average consecutive frames along the time axis only.
+
+    ``bin_frames`` input frames collapse into one output frame, so the spatial
+    size is untouched while the frame count becomes ``ceil(T / bin_frames)``. A
+    trailing group shorter than ``bin_frames`` is averaged over the frames it
+    actually holds. Each output frame accumulates in float64 before the result is
+    cast back to float32, which keeps long recordings from drifting.
+    """
+    arr = np.asarray(movie, dtype=np.float32)
+    if arr.ndim != 3:
+        raise ValueError("时间 Bin 均值需要 (帧, 高, 宽) 三维视频")
+    bin_frames = max(1, int(bin_frames))
+    frame_count = int(arr.shape[0])
+    if frame_count == 0:
+        return arr.copy()
+    bin_count = (frame_count + bin_frames - 1) // bin_frames
+    out = np.empty((bin_count,) + arr.shape[1:], dtype=np.float32)
+    for index in range(bin_count):
+        start = index * bin_frames
+        stop = min(frame_count, start + bin_frames)
+        out[index] = arr[start:stop].mean(axis=0, dtype=np.float64)
+    return out
+
+
+def frame_moving_average_movie(movie: np.ndarray, window: int = 3) -> np.ndarray:
+    """Centered moving average along the frame axis, keeping shape and frame rate.
+
+    The window is ``[t - half, t - half + window - 1]`` with ``half = (window - 1)
+    // 2``, so odd windows are exactly centered and even windows take one extra
+    frame after the current one. Frame-axis edges are replicated rather than zero
+    filled, which avoids the dark leading and trailing frames a zero-padded
+    convolution would create.
+    Runs as a float64 running sum so extra memory stays at one frame.
+    """
+    arr = np.asarray(movie, dtype=np.float32)
+    if arr.ndim != 3:
+        raise ValueError("图像滑动均值需要 (帧, 高, 宽) 三维视频")
+    window = max(1, int(window))
+    frame_count = int(arr.shape[0])
+    if window <= 1 or frame_count <= 1:
+        return arr.copy()
+    half = (window - 1) // 2
+    padded = np.clip(np.arange(-half, frame_count + window - 1 - half), 0, frame_count - 1)
+    out = np.empty_like(arr)
+    acc = np.zeros(arr.shape[1:], dtype=np.float64)
+    for offset in padded[:window]:
+        acc += arr[int(offset)]
+    out[0] = (acc / window).astype(np.float32)
+    for frame in range(1, frame_count):
+        acc += arr[int(padded[frame + window - 1])] - arr[int(padded[frame - 1])]
+        out[frame] = (acc / window).astype(np.float32)
+    return out
+
+
+def time_bin_frame_bounds(
+    frame_count: int,
+    bin_frames: int,
+    invalid_start_frames: int = 0,
+    invalid_end_frames: int = 0,
+) -> tuple[int, int, int]:
+    """Map the frame count and invalid-frame markers across a temporal bin mean.
+
+    Returns ``(bin_count, invalid_start_bins, invalid_end_bins)``. A bin is kept
+    only when it lies entirely inside the previous valid range, so a bin that
+    mixes valid and invalid frames counts as invalid.
+    """
+    frame_count = int(frame_count)
+    bin_frames = max(1, int(bin_frames))
+    if frame_count <= 0:
+        raise ValueError("视频总帧数必须大于 0")
+    invalid_start = int(invalid_start_frames)
+    invalid_end = int(invalid_end_frames)
+    if invalid_start < 0 or invalid_end < 0:
+        raise ValueError("无效起始帧数和无效尾帧数必须大于或等于 0")
+    if invalid_start + invalid_end >= frame_count:
+        raise ValueError(f"无效帧范围 {invalid_start}+{invalid_end} 必须小于视频总帧数 {frame_count}")
+    if bin_frames >= frame_count:
+        raise ValueError(f"Bin 帧数 {bin_frames} 必须小于视频总帧数 {frame_count}，否则整段视频只剩 1 帧。")
+    bin_count = (frame_count + bin_frames - 1) // bin_frames
+    start_bins = (invalid_start + bin_frames - 1) // bin_frames
+    valid_end = frame_count - invalid_end
+    kept_bins = valid_end // bin_frames
+    if invalid_end == 0 and frame_count % bin_frames:
+        kept_bins += 1
+    end_bins = max(0, bin_count - kept_bins)
+    if start_bins + end_bins >= bin_count:
+        raise ValueError(
+            f"按 {bin_frames} 帧求 Bin 后共有 {bin_count} 帧，"
+            f"无效帧范围覆盖 {start_bins + end_bins} 帧，已无剩余有效帧，请减小 Bin 帧数或无效帧数量。"
+        )
+    return bin_count, start_bins, end_bins
+
+
+def remap_protocol_for_time_bin(protocol: dict, bin_frames: int) -> tuple[dict, list[str]]:
+    """Convert a frame-based protocol to the coordinates of a time-binned movie.
+
+    Frame-derived protocol entries have to follow the movie when consecutive
+    frames are averaged: the effective frame rate is divided by ``bin_frames``,
+    each frame range keeps only the bins that fall entirely inside the original
+    range, and a viewed frame or detected trigger is mapped to the bin holding it.
+    Returns the adapted protocol plus Chinese notes describing every change.
+    """
+    bin_frames = max(1, int(bin_frames))
+    adapted = dict(protocol)
+    notes: list[str] = []
+    if bin_frames <= 1:
+        return adapted, notes
+    frame_count = int(adapted["frame_count"])
+    bin_count, invalid_start, invalid_end = time_bin_frame_bounds(
+        frame_count,
+        bin_frames,
+        int(adapted.get("invalid_start_frames", 0)),
+        int(adapted.get("invalid_end_frames", 0)),
+    )
+    old_fs = float(adapted.get("fs", 0.0) or 0.0)
+    new_fs = old_fs / float(bin_frames) if old_fs > 0 else old_fs
+    old_baseline_start = int(adapted.get("baseline_start_frame", 0))
+    old_baseline_duration = int(adapted.get("baseline_duration_frames", 0))
+    if old_baseline_duration > 0:
+        baseline_end = old_baseline_start + old_baseline_duration
+        last_valid_start = max(invalid_start, bin_count - invalid_end - 1)
+        baseline_start = min(max((old_baseline_start + bin_frames - 1) // bin_frames, invalid_start), last_valid_start)
+        if baseline_end >= frame_count:
+            baseline_stop = bin_count
+        else:
+            baseline_stop = baseline_end // bin_frames
+        baseline_stop = min(max(baseline_stop, baseline_start + 1), bin_count - invalid_end)
+        if baseline_stop <= baseline_start:
+            baseline_start = last_valid_start
+            baseline_stop = baseline_start + 1
+        baseline_duration = baseline_stop - baseline_start
+    else:
+        baseline_start = max(invalid_start, old_baseline_start // bin_frames)
+        baseline_duration = 0
+    current_frame = min(max(0, int(adapted.get("current_frame", 0)) // bin_frames), bin_count - 1)
+    triggers = np.asarray(adapted.get("trigger_frames", []), dtype=int).reshape(-1)
+    remapped_triggers = np.unique(triggers // bin_frames) if triggers.size else triggers.astype(int)
+
+    adapted.update(
+        frame_count=bin_count,
+        fs=new_fs,
+        invalid_start_frames=invalid_start,
+        invalid_end_frames=invalid_end,
+        baseline_start_frame=baseline_start,
+        baseline_duration_frames=baseline_duration,
+        current_frame=current_frame,
+        trigger_frames=remapped_triggers,
+    )
+
+    def seconds(frames: float) -> str:
+        return f"{frames / old_fs:.2f} s" if old_fs > 0 else f"{frames} 帧"
+
+    notes.append(f"时间 Bin 均值：每 {bin_frames} 帧合成 1 帧，{frame_count} 帧 → {bin_count} 帧。")
+    if old_fs > 0:
+        notes.append(
+            f"帧率按 Bin 换算：{old_fs:.4g} Hz → {new_fs:.4g} Hz；"
+            f"1 帧现在代表 {bin_frames / old_fs:.4g} s"
+            + (
+                f"，末帧不足 {bin_frames} 帧时实际时长更短。"
+                if frame_count % bin_frames
+                else "。"
+            )
+        )
+
+    def note_range(name, before, after):
+        if int(before) != int(after):
+            notes.append(
+                f"{name}已换算：{int(before)} 帧（{seconds(int(before))}）→ {int(after)} 帧"
+                "（只保留完全落在原区间内的 Bin）。"
+            )
+
+    note_range("无效起始帧数", protocol.get("invalid_start_frames", 0), invalid_start)
+    note_range("无效尾帧数", protocol.get("invalid_end_frames", 0), invalid_end)
+    if old_baseline_duration > 0:
+        note_range("基线起始帧", old_baseline_start, baseline_start)
+        note_range("基线持续帧数", old_baseline_duration, baseline_duration)
+    if remapped_triggers.size:
+        notes.append(f"刺激触发帧已换算到 Bin 坐标，共 {int(remapped_triggers.size)} 个。")
+    return adapted, notes
+
+
 def background_subtract(
     movie: np.ndarray,
     sigma: float = 20.0,

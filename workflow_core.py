@@ -17,6 +17,8 @@ SUPPORTED_FUNCTIONS = frozenset(
         "image_shift",
         "gaussian_smooth",
         "median_filter",
+        "temporal_bin_mean",
+        "frame_moving_average",
         "background_subtract",
         "bleach_correction",
         "enhance_contrast",

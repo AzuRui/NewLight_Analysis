@@ -2327,3 +2327,51 @@
   `ls-remote` 回读远程 `refs/heads/codex/unified-gpu-addon` = `fcac2c34aaa800b23bfd84c67b61c9b6e41cd004`，与本地
   `git rev-parse HEAD` 一致，`git push` 前没有 `fetch`/`rebase`，说明远程没被网页端提交领先。
   结论照旧：`github.com` 抖动时先重试，别急着改远程 URL 或找代理端口。
+- 2026-12-15: 新增两种"只动时间轴"的视频均值处理——`时间 Bin 均值` 与 `时间滑动平均`。
+  **动因**：用户要求"增加对视频数据求 bin 的功能，这个 bin 不调节空间大小只做时间求 bin，同时增加对图像的
+  滑动平均功能。即增加视频数据的图像均值，和滑动均值两种视频均值处理方式"。此前预处理面板里的平滑项
+  （高斯、中值）都只在帧内做空间滤波，时间轴上没有任何降噪声手段，而时间维求 bin 恰好是双光子提信噪比的常用做法。
+  **口径（先定判据再写代码）**：① Bin 均值只压缩帧数，`H/W` 与像素网格一个字节都不动，输出帧数
+  `⌈T/bin⌉`，末尾残帧按实际帧数求均值；② 滑动平均保形（帧数、尺寸、帧率都不变），窗口
+  `[t-⌊(w-1)/2⌋, t-⌊(w-1)/2⌋+w-1]`，奇数严格居中、偶数在当前帧之后多取一帧，**边界用最近帧复制而不是补零**
+  （补零会把首尾若干帧做暗，那是画法的便利、不是数据的物理）；③ Bin 之后凡是"帧"为单位的协议项都必须换算，
+  否则界面里留着旧帧号，下一次手动分析就读到越界或错位的窗口——换算规则取保守侧：**只保留完全落在原区间内的
+  bin**（左端向上取整、右端向下取整），帧率除以 bin，浏览帧号与刺激触发帧映射到所在的 bin。
+  **实测（`E:/WorkSpace/NewLight_BuildCache/time_mean_check/verify_time_mean.py` → `verify.log`，
+  输入 `example/2CAFE.avi`，800×500×500 float32 @10 Hz）**：bin=4 输出 `(200, 500, 500)`、
+  `spatial_unchanged=True`、与独立参考实现 `max|out-reference|=0`，全局均值 24.878334→24.878334
+  （相对误差 0.000e+00），每组帧均值的最大偏差 3.815e-06。降噪幅度不用 MAD 二阶差分估计器：这段 8-bit MJPG
+  的量化与压缩噪声是时间相关的，同一条估计器在 bin4 上给 1.00×、在 slide5 上给 5.00×，两个都对不上理论的
+  2.00×/2.24×，所以改成**已知噪声注入法**——注入 σ=2.0 灰度白噪声后与"无噪数据的同法处理"对比，
+  bin4 残留误差 1.0002（理论 2/√4=1.0000，实测降噪 2.00×），slide5 残留 0.8963（理论 2/√5=0.8944，
+  实测 2.23×）。滑动平均：形状保持、`max|out-reference|=0`、窗口=1 恒等；边界复制的实际效果是 frame0 亮度
+  24.9692→24.3874（比 0.9767，差异来自数据本身开头在爬升），而同一点用零填充卷积会得到 8.40 对原值 14.00
+  （约 40% 暗化），证实不会产生暗边缘帧。代价量化在案：ROI(150:250,150:250) 在共享基线下的 dF/F，
+  std raw 0.15687 / bin4 0.11046 / slide5 0.09887，peak-to-peak 0.71910 → 0.50824（bin4）→ 0.45419（slide5），
+  即两种时间平滑都会压平快钙瞬变，这条写进了面板说明而不是藏在实现里。协议换算实跑
+  （T=800, fs=10, 无效 30+15, 基线 100+250, 浏览帧 437, 触发 [98,99,100,555,799], bin=4）→
+  (200, 2.5 Hz, 8+4, 基线 25+62, 109, [24,25,138,199])；有效时长 75.500→75.200 s、基线窗 25.000→24.800 s，
+  误差都小于一个 bin 的 0.40 s。下游 `baseline_from_frames`/`compute_projection`/`extract_traces` 在 bin 后
+  的短片上照常工作（traces=(200,1)，行数=bin 数；均值投影仍 (500,500)）。耗时（CPU，newlight_cpu）：
+  bin4 0.44 s（453 Mvox/s）、slide5 1.33 s（150 Mvox/s），800×500×500。交付件读回：
+  `2CAFE_bin4_fs2.5Hz.avi` 帧数 200/fps 2.5000/codec MJPG/500×500，`2CAFE_slide5_fs10Hz.avi`
+  帧数 800/fps 10.0000，TIFF 页数 800 与 200、页形状 (500,500) float32。
+  **实现**：`analysis_core.py` 新增 `temporal_bin_mean_movie`、`frame_moving_average_movie`（两个都是逐组/滑窗
+  float64 累加，额外内存一帧，不写 GPU 分支——瓶颈是内存带宽）、`time_bin_frame_bounds`、
+  `remap_protocol_for_time_bin`（返回换算后的协议与逐条中文说明）；`ui_text_zh.PREPROCESS_PANEL_SPECS` 在
+  "中值滤波"之后插入 `temporal_bin_mean`（默认 Bin 帧数 4）和 `frame_moving_average`（默认窗口 5），侧栏按钮由既有
+  注册表循环自动生成；`NewLight_Analysis.py` 的 `apply_movie_operation` 增加关键字 `protocol_adapter=None`
+  （不传时行为逐字节不变），在 worker 里先用适配器换算窗口再算基线与投影，`finish` 里调新方法
+  `apply_protocol_values` 把帧率/无效帧/基线/浏览帧/触发帧写回面板与 state 并打日志；
+  `workflow_core.SUPPORTED_FUNCTIONS` 加入两个 id，所以这两步能进保存的工作流并在别的数据上重放。
+  **判据**：新增 `tests/test_time_mean.py` 19 项（数值精确性对照独立参考实现、形状与恒等、边界不暗化、
+  bin 边界换算的枚举用例、协议换算、两条面板分派、`apply_movie_operation` 真的用换算后的窗口算基线、
+  `apply_protocol_values` 写回面板、工作流往返）；`tests/test_chinese_localization.py` 面板计数 12→14 并断言
+  两条新说明里的关键句；`tests/test_workflow_gui.py::ACTION_VALUES` 补两项，使白名单里每个函数都被参数捕获测试覆盖。
+  **回归**：离线全套 `1 failed, 442 passed, 2 skipped, 15 subtests passed in 21.26s`；两个 skip 是 Tk 缺
+  `text.tcl`（`test_auto_crop_gui.py` 等既有环境条目），唯一失败仍是
+  `tests/test_caiman_headless.py::test_caiman_version_uses_bundled_release_without_git_or_package_directory`
+  在 `newlight_cpu` 里 `ModuleNotFoundError: No module named 'torch'`，与本轮无关。
+  **待办**：装机版还看不到这两个按钮——核心要第 8 次 PyInstaller 重建并替换安装包资产；上一轮那个
+  "`check_backends.bat` 下载 GPU 扩展时 SSL EOF 直接退出，是否把 `_download_to` 加固成重试+Range 续传+
+  api.github.com 资产端点回退"的问题还没定，若要修建议并进同一次重建，免得连着换两次安装包。
