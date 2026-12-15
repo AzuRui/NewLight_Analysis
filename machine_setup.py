@@ -2,15 +2,20 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import http.client
 import json
 import os
+import re
 import runpy
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from dataclasses import dataclass
@@ -35,6 +40,22 @@ VisibilityCallback = Callable[[bool], None]
 # printed once at least this many seconds have been measured.
 PROGRESS_WINDOW_SECONDS = 2.0
 MEASURABLE_RATE_WINDOW_SECONDS = 0.05
+# The unified GPU addon is about 2.5 GB, and a single SSL EOF used to abort the
+# whole install with nothing kept on disk. Downloads now retry with backoff,
+# resume from the bytes already written, and fall back to the api.github.com
+# asset endpoint because github.com and api.github.com do not always fail
+# together on this network.
+DOWNLOAD_USER_AGENT = "NewLight_Analysis/1.0"
+DOWNLOAD_TIMEOUT_SECONDS = 300
+DOWNLOAD_LOOKUP_TIMEOUT_SECONDS = 60
+DOWNLOAD_ATTEMPTS = 6
+DOWNLOAD_RETRY_BASE_SECONDS = 2.0
+DOWNLOAD_RETRY_CAP_SECONDS = 30.0
+DOWNLOAD_RESERVE_BYTES = 512 * 1024 * 1024
+RETRIABLE_HTTP_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
+# Disk full, permission denied, path too long and "no such file" are the machine's
+# fault, not the network's, so retrying only burns time.
+NON_RETRIABLE_OS_ERROR_CODES = frozenset({2, 13, 22, 28, 36, 206})
 
 
 @dataclass(frozen=True)
@@ -197,13 +218,21 @@ def _rate_text(bytes_done: float, seconds: float) -> str:
 
 def _describe_setup_error(exc: BaseException) -> str:
     """Turn a download/extract/copy failure into text the user can act on."""
+    if isinstance(exc, (DownloadIntegrityError, DownloadExhaustedError)):
+        return str(exc)
     if isinstance(exc, urllib.error.HTTPError):
         return (
             f"HTTP {exc.code} {exc.reason}（{exc.url}）；"
             "下载地址被拒绝，通常是网络代理或未登录导致的"
         )
     if isinstance(exc, urllib.error.URLError):
-        return f"网络错误：{exc.reason}；请确认这台机器能访问 GitHub 下载域名（必要时配置代理）"
+        detail = getattr(exc, "reason", None) or exc
+        tail = ""
+        if "EOF occurred in violation of protocol" in str(detail):
+            tail = "；这是 TLS 连接被中途切断，程序会重试并从已下载的字节续传"
+        return (
+            f"网络错误：{detail}；请确认这台机器能访问 GitHub 下载域名（必要时配置代理）{tail}"
+        )
     if isinstance(exc, zipfile.BadZipFile):
         return "缓存的安装包不是有效 ZIP 或已损坏；删除缓存后重新下载"
     if isinstance(exc, OSError):
@@ -288,9 +317,171 @@ def _response_length(response) -> int | None:
     value = response.headers.get("Content-Length") if response is not None else None
     try:
         parsed = int(str(value).strip())
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, AttributeError):
         return None
     return parsed if parsed > 0 else None
+
+
+def _response_status(response) -> int:
+    try:
+        return int(getattr(response, "status", None) or response.getcode())
+    except (TypeError, ValueError, AttributeError):
+        return 200
+
+
+def _expected_total_bytes(response, resumed_bytes: int) -> int | None:
+    """Full size of the remote file, from ``Content-Range`` or ``Content-Length``."""
+    header = None
+    try:
+        header = response.headers.get("Content-Range")
+    except AttributeError:
+        header = None
+    if header and "/" in str(header):
+        tail = str(header).rsplit("/", 1)[1].strip()
+        if tail.isdigit():
+            return int(tail)
+        if tail == "*":
+            return None
+    length = _response_length(response)
+    return length + resumed_bytes if length is not None else None
+
+
+class DownloadIntegrityError(RuntimeError):
+    """The bytes arrived but are not the bytes the manifest asked for."""
+
+
+class DownloadExhaustedError(RuntimeError):
+    """Every attempt was interrupted; the partial cache is kept for a resume."""
+
+
+class _StreamTruncated(Exception):
+    """The connection ended before the advertised byte count arrived."""
+
+
+RELEASE_DOWNLOAD_PATTERN = re.compile(
+    r"^https://github\.com/([^/]+)/([^/]+)/releases/download/([^/]+)/(.+?)/?$",
+    re.IGNORECASE,
+)
+_ASSET_ENDPOINT_CACHE: dict[tuple[str, str, str, str], tuple[str, str]] = {}
+
+
+def release_asset_api_url(
+    url: str, *, opener: Callable = urllib.request.urlopen
+) -> tuple[str, str]:
+    """Map a browser release-download URL to its ``api.github.com`` asset URL.
+
+    Returns ``(url, note)``; ``url`` is empty when no fallback route exists.  The
+    note is meant for the console so a failed lookup is never silent.
+    """
+    match = RELEASE_DOWNLOAD_PATTERN.match(str(url).strip())
+    if not match:
+        return "", "该地址不是 GitHub Release 下载链接，没有备用端点可切换。"
+    owner, repo, tag, name = (urllib.parse.unquote(part) for part in match.groups())
+    key = (owner, repo, tag, name)
+    if key in _ASSET_ENDPOINT_CACHE:
+        return _ASSET_ENDPOINT_CACHE[key]
+    api = (
+        f"https://api.github.com/repos/{owner}/{repo}/releases/tags/"
+        f"{urllib.parse.quote(tag, safe='')}"
+    )
+    resolved = ""
+    note = ""
+    try:
+        request = urllib.request.Request(
+            api,
+            headers={"User-Agent": DOWNLOAD_USER_AGENT, "Accept": "application/vnd.github+json"},
+        )
+        with opener(request, timeout=DOWNLOAD_LOOKUP_TIMEOUT_SECONDS) as response:
+            payload = json.loads(response.read().decode("utf-8", errors="replace"))
+        names = []
+        for asset in payload.get("assets", []) or []:
+            asset_name = str(asset.get("name", ""))
+            names.append(asset_name)
+            if asset_name == name and str(asset.get("url", "")).startswith("https://api.github.com/"):
+                resolved = str(asset["url"])
+                break
+        if not resolved:
+            note = f"API 端点里找不到资产 {name}（该发布有 {len(names)} 个资产），沿用原地址。"
+    except Exception as exc:  # a missing fallback route must never break the primary download
+        note = f"API 端点查询失败（{_describe_setup_error(exc)}），沿用原地址。"
+    _ASSET_ENDPOINT_CACHE[key] = (resolved, note)
+    return _ASSET_ENDPOINT_CACHE[key]
+
+
+def _is_retriable_download_error(exc: BaseException) -> bool:
+    """Decide whether an interrupted transfer is worth another attempt."""
+    if isinstance(exc, _StreamTruncated):
+        return True
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in RETRIABLE_HTTP_STATUS
+    if isinstance(exc, http.client.HTTPException):  # IncompleteRead, RemoteDisconnected
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        reason = getattr(exc, "reason", None)
+        return getattr(reason, "errno", None) not in NON_RETRIABLE_OS_ERROR_CODES
+    if isinstance(exc, (socket.timeout, TimeoutError, ssl.SSLError)):
+        return True
+    if isinstance(exc, OSError):
+        return getattr(exc, "errno", None) not in NON_RETRIABLE_OS_ERROR_CODES
+    return False
+
+
+def _download_headers(url: str, resume_bytes: int) -> dict[str, str]:
+    """Build the request headers for one attempt, including the Range request."""
+    headers = {"User-Agent": DOWNLOAD_USER_AGENT, "Accept": "*/*"}
+    if urllib.parse.urlsplit(str(url)).hostname == "api.github.com":
+        # The API asset endpoint serves JSON unless asked for the bytes.
+        headers["Accept"] = "application/octet-stream"
+    if resume_bytes > 0:
+        headers["Range"] = f"bytes={resume_bytes}-"
+    return headers
+
+
+def _download_attempt(
+    destination: Path,
+    url: str,
+    *,
+    resume_bytes: int,
+    label: str,
+    progress: ProgressCallback | None,
+    cache_dir: Path,
+) -> tuple[int, int | None]:
+    """One ranged GET; returns ``(bytes_on_disk, advertised_total)``."""
+    request = urllib.request.Request(url, headers=_download_headers(url, resume_bytes))
+    with urllib.request.urlopen(request, timeout=DOWNLOAD_TIMEOUT_SECONDS) as response:
+        status = _response_status(response)
+        if resume_bytes > 0 and status != 206:
+            # The endpoint ignored the Range header, so the body is the whole file.
+            _emit(progress, f"{label}：服务端不支持断点续传（返回 {status}），从 0 字节重下。")
+            resume_bytes = 0
+        total = _expected_total_bytes(response, resume_bytes)
+        remaining = max((total or 0) - resume_bytes, 0) if total else 0
+        free = shutil.disk_usage(cache_dir).free
+        if remaining and free < remaining + DOWNLOAD_RESERVE_BYTES:
+            raise RuntimeError(
+                f"下载前磁盘空间不足：{label} 还需约 {_human_size(remaining)}，"
+                f"缓存目录所在盘剩余 {_human_size(free)}，请清理空间后重试"
+            )
+        size_text = f"共 {_human_size(total)}" if total else "大小未知"
+        _emit(
+            progress,
+            f"开始下载 {label}：{size_text}，本次从第 {resume_bytes} 字节起，"
+            f"缓存盘剩余 {_human_size(free)}",
+        )
+        with destination.open("ab" if resume_bytes else "wb") as output:
+            if not resume_bytes:
+                output.truncate(0)
+            _stream_to_file(
+                response,
+                output,
+                label=label,
+                progress=progress,
+                total=total - resume_bytes if total else None,
+            )
+        written = destination.stat().st_size
+    if total and written < total:
+        raise _StreamTruncated(f"{label} 连接提前结束：{written}/{total} 字节")
+    return written, total
 
 
 def _download_to(
@@ -300,21 +491,98 @@ def _download_to(
     label: str,
     progress: ProgressCallback | None,
     cache_dir: Path,
+    expected_hash: str | None = None,
+    attempts: int | None = None,
+    sleep: Callable[[float], None] | None = None,
+    backoff_base: float | None = None,
+    backoff_cap: float | None = None,
 ) -> int:
-    """Download one URL to disk with byte progress and a pre-flight space check."""
-    request = urllib.request.Request(url, headers={"User-Agent": "NewLight_Analysis/1.0"})
-    with urllib.request.urlopen(request, timeout=300) as response:
-        total = _response_length(response)
-        free = shutil.disk_usage(cache_dir).free
-        if total and free < total + 512 * 1024 * 1024:
-            raise RuntimeError(
-                f"下载前磁盘空间不足：{label} 约 {_human_size(total)}，"
-                f"缓存目录所在盘剩余 {_human_size(free)}，请清理空间后重试"
+    """Download one URL to disk, resuming across retries and verifying the digest.
+
+    ``expected_hash`` is checked here so a resumed transfer can never install a
+    mismatched payload: a bad prefix is dropped and refetched from zero once.
+    Interrupted partial files stay on disk (that is what makes a resume possible)
+    and the final error names them.  The retry knobs are read when the call runs,
+    not when this function was defined, so a test can shorten the backoff.
+    """
+    total_attempts = max(1, int(DOWNLOAD_ATTEMPTS if attempts is None else attempts))
+    wait = sleep if sleep is not None else time.sleep
+    retry_base = DOWNLOAD_RETRY_BASE_SECONDS if backoff_base is None else backoff_base
+    retry_cap = DOWNLOAD_RETRY_CAP_SECONDS if backoff_cap is None else backoff_cap
+    chain = [url]
+    clean_restart_used = False
+    last_error: BaseException | None = None
+    for attempt in range(1, total_attempts + 1):
+        have = destination.stat().st_size if destination.is_file() else 0
+        if attempt >= 2 and len(chain) == 1:
+            fallback, note = release_asset_api_url(url)
+            if note:
+                _emit(progress, f"{label}：{note}")
+            if fallback:
+                chain.append(fallback)
+                _emit(progress, f"{label}：改用 API 资产端点重试（{fallback}）")
+        target = chain[(attempt - 1) % len(chain)]
+        try:
+            written, total = _download_attempt(
+                destination,
+                target,
+                resume_bytes=have,
+                label=label,
+                progress=progress,
+                cache_dir=cache_dir,
             )
-        size_text = f"约 {_human_size(total)}" if total else "大小未知"
-        _emit(progress, f"开始下载 {label}：{size_text}，缓存盘剩余 {_human_size(free)}")
-        with destination.open("wb") as output:
-            return _stream_to_file(response, output, label=label, progress=progress, total=total)
+        except Exception as exc:
+            if isinstance(exc, urllib.error.HTTPError) and exc.code == 416:
+                # The leftover cache is longer than the remote file, so it cannot be a
+                # prefix of it; drop it and start over instead of failing.
+                destination.unlink(missing_ok=True)
+                last_error = exc
+                if attempt >= total_attempts:
+                    break
+                _emit(progress, f"{label}：缓存比远端文件更长（HTTP 416），已删除缓存并整段重下。")
+                continue
+            # A digest mismatch is the payload being wrong, not the link being flaky.
+            if isinstance(exc, DownloadIntegrityError) or not _is_retriable_download_error(exc):
+                raise
+            last_error = exc
+            kept = destination.stat().st_size if destination.is_file() else 0
+            if attempt >= total_attempts:
+                break
+            delay = min(retry_cap, retry_base * (2 ** (attempt - 1)))
+            _emit(
+                progress,
+                f"下载 {label} 第 {attempt}/{total_attempts} 次中断："
+                f"{_describe_setup_error(exc)}；已保留 {_human_size(kept)}，"
+                f"{delay:.0f}s 后断点续传",
+            )
+            wait(delay)
+            continue
+        if not expected_hash:
+            return written
+        digest = _hash_file(destination, label=f"{label} SHA-256", progress=progress)
+        if digest == expected_hash:
+            return written
+        size = destination.stat().st_size if destination.is_file() else 0
+        destination.unlink(missing_ok=True)
+        if have and not clean_restart_used and attempt < total_attempts:
+            clean_restart_used = True
+            _emit(
+                progress,
+                f"{label}：续传前缀与清单不符（得到 {digest[:12]}…），"
+                f"已丢弃 {size} 字节缓存并整段重下。",
+            )
+            continue
+        raise DownloadIntegrityError(
+            f"{label} 下载完成但 SHA-256 与清单不一致（期望 {expected_hash[:12]}…，"
+            f"得到 {digest[:12]}…），已删除缓存文件 {destination}。"
+        )
+    kept = destination.stat().st_size if destination.is_file() else 0
+    raise DownloadExhaustedError(
+        f"{label} 连续 {total_attempts} 次都没下完："
+        f"{_describe_setup_error(last_error) if last_error else '未知原因'}；"
+        f"已保留 {kept} 字节于 {destination}，网络恢复后重新运行即可从该处续传"
+        + ("（已改用备用端点仍失败，请检查代理或换网络）" if len(chain) > 1 else "")
+    )
 
 
 def _show_dialog(dialog_visibility: VisibilityCallback | None, callback):
@@ -544,6 +812,7 @@ def ensure_gpu_addon(
     temporary_archive = archive_path.with_suffix(".zip.part")
     part_paths: list[Path] = []
     install_started = time.monotonic()
+    addon_installed = False
     try:
         cache_dir.mkdir(parents=True, exist_ok=True)
         _emit(progress, f"下载缓存目录：{cache_dir}")
@@ -558,7 +827,10 @@ def ensure_gpu_addon(
             archive_ready = _hash_file(archive_path, label="缓存安装包", progress=progress) == archive_hash
             _emit(
                 progress,
-                "缓存校验通过，跳过下载。" if archive_ready else "缓存与清单不一致，将重新下载并覆盖。",
+                "缓存校验通过，跳过下载。"
+                if archive_ready
+                else f"缓存与清单不一致（{_human_size(archive_path.stat().st_size)}），"
+                "将重新下载并覆盖；分段缓存会尽量保留用于断点续传。",
             )
 
         if not archive_ready:
@@ -578,9 +850,8 @@ def ensure_gpu_addon(
                         label=f"分段 {index}/{len(parts)}",
                         progress=progress,
                         cache_dir=cache_dir,
+                        expected_hash=part_hash,
                     )
-                    if _hash_file(part_path, label=f"分段 {index}", progress=progress) != part_hash:
-                        return False, f"GPU 扩展分段 {index} SHA-256 校验失败，已拒绝安装。"
                 needed = sum(path.stat().st_size for path in part_paths if path.is_file())
                 free = shutil.disk_usage(cache_dir).free
                 if free < needed + 512 * 1024 * 1024:
@@ -600,6 +871,11 @@ def ensure_gpu_addon(
                                 progress=progress,
                                 total=part_path.stat().st_size,
                             )
+                # Each part is already digest-checked, but the manifest's archive hash
+                # is what the installed addon is finally verified against.
+                if _hash_file(temporary_archive, label="合并后安装包", progress=progress) != archive_hash:
+                    temporary_archive.unlink(missing_ok=True)
+                    return False, "GPU 扩展分段合并后的 SHA-256 与清单不一致，已拒绝安装并删除合并文件。"
             else:
                 _download_to(
                     temporary_archive,
@@ -607,9 +883,8 @@ def ensure_gpu_addon(
                     label="安装包",
                     progress=progress,
                     cache_dir=cache_dir,
+                    expected_hash=archive_hash,
                 )
-            if _hash_file(temporary_archive, label="新下载安装包", progress=progress) != archive_hash:
-                return False, "GPU 扩展 SHA-256 校验失败，已拒绝安装。"
             temporary_archive.replace(archive_path)
 
         staging = Path(tempfile.mkdtemp(prefix="newlight_gpu_addon_"))
@@ -702,6 +977,7 @@ def ensure_gpu_addon(
             return False, f"扩展文件已复制，但完整性检查仍未通过：{addon_dir}"
         message = "统一 GPU 扩展安装完成。"
         _emit(progress, f"{message} 总耗时 {time.monotonic() - install_started:.1f}s")
+        addon_installed = True
         return True, message
     except (OSError, urllib.error.URLError, zipfile.BadZipFile, RuntimeError, ValueError) as exc:
         reason = f"GPU 扩展下载或安装失败：{_describe_setup_error(exc)}"
@@ -714,9 +990,24 @@ def ensure_gpu_addon(
                 pass
         return False, reason
     finally:
-        temporary_archive.unlink(missing_ok=True)
-        for part_path in part_paths:
-            part_path.unlink(missing_ok=True)
+        if addon_installed:
+            temporary_archive.unlink(missing_ok=True)
+            for part_path in part_paths:
+                part_path.unlink(missing_ok=True)
+        else:
+            # A failed run must leave the downloaded bytes behind, otherwise the next
+            # attempt starts from zero again.  The merged scratch file is the only one
+            # that cannot be resumed from.
+            if part_paths:
+                temporary_archive.unlink(missing_ok=True)
+            resumable = part_paths if part_paths else [temporary_archive]
+            for path in resumable:
+                if path.is_file() and path.stat().st_size:
+                    _emit(
+                        progress,
+                        f"保留分段缓存 {path.name}（{_human_size(path.stat().st_size)}）"
+                        f"用于下次断点续传；不需要时删除 {path} 即可释放空间。",
+                    )
 
 
 # Public compatibility alias for older integrations and saved scripts.
