@@ -2386,3 +2386,113 @@
   第二次直连重试即成功（`5eac85b..48728a9`），`git ls-remote` 回读
   `48728a9ba88bc79c16b6b948098efdc2f36bb80b` 与本地 HEAD 一致——又一次是 github.com 与 api.github.com
   分裂，先重试而不是急着找代理端口。
+- 2026-12-15: 把 GPU 扩展下载改成"断了能接着下"——重试 + `Range` 续传 + `api.github.com` 资产端点回退。
+  **动因**：用户截图里 `check_backends.bat` 停在 `缓存与清单不一致，将重新下载并覆盖。` 就直接退出，
+  没有任何错误。机制是旧的 `machine_setup._download_to` 只 `urlopen` 一次、以 `"wb"` 落盘，
+  而 `ensure_gpu_addon` 的 `finally` 无条件删掉所有分段，所以 1.5 GB 的分段遇到一次
+  `WinError 10054` / SSL EOF 就全丢，下次从 0 重来，日志里连原因都没有。用户拍板"先修下载再重建"。
+  **口径**：只有连接级失败才重试（`ConnectionResetError`、`socket.timeout`/`TimeoutError`、
+  `http.client.IncompleteRead`/`RemoteDisconnected`、`URLError` 包装的以上各类，以及
+  408/425/429/500/502/503/504），磁盘满 / 无权限 / 路径过长 / 文件不存在归为永久错误直接抛出——
+  机器自己的毛病不该烧重试预算；403 这类被明确拒绝的请求不重试。续传的判据是**服务端实际收到的
+  `Range` 头**，不是我推算的偏移量。
+  **实现**：`_download_to` 默认 6 次、退避 2→4→8→16→30 s 封顶；每次以 `"ab"` 从已有字节续传并带
+  `Range: bytes=N-`，用 `Content-Range` 的总长判断是否被静默截断，服务端忽略 Range 返回 200 时
+  从 0 重下并说明，416 表示本地比远端长则删缓存重开；带 `expected_hash` 时下完即校验，前缀不符
+  丢弃该段并干净重下一次（`续传前缀与清单不符`）；第一次连接级失败后改走
+  `api.github.com/repos/…/releases/assets/{id}`（`Accept: application/octet-stream`），
+  解析结果缓存在 `_ASSET_ENDPOINT_CACHE`。真下不完时抛 `DownloadExhaustedError`，消息写清保留了多少
+  字节、文件路径、下次运行会续传；`_describe_setup_error` 对 SSL EOF 追加"这是 TLS 连接被中途切断，
+  程序会重试并从已下载的字节续传"。`ensure_gpu_addon` 失败路径不再删分段，改为打印
+  `保留分段缓存 …（大小）用于下次断点续传；不需要时删除 … 即可释放空间`，合并出的临时包才删；
+  合并包与单文件路径都补了 SHA-256 复核，不符即删缓存并返回失败。
+  **踩过的坑**：`attempts: int = DOWNLOAD_ATTEMPTS` 和 `sleep: Callable = time.sleep` 这类默认参数在
+  import 时绑定，monkeypatch 模块常量和 `time.sleep` 全都无效，集成测试因此真跑了 2+4+8+16+30 s 的退避
+  （单测 61 s）。改成 `None` 哨兵、调用时才解析，测试套件回到 6.29 s。
+  **判据**：新增 `tests/test_download_resume.py` 26 项，全部走真实 socket——本地
+  `ThreadingHTTPServer` 故意截断响应体、忽略 `Range`、返回固定错误码，断言的是服务器**收到**的
+  `Range` 头（截断后第一次续传是 `bytes=75000-`）、命中次数、落盘字节，以及接缝逐字节等值；
+  端到端那条验证失败的 `ensure_gpu_addon` 会留下 `.part01`，第二次从 `bytes={stalled}-` 接上、装成、
+  删分段、缓存里只剩 digest 正确的合并包。本轮复跑 `26 passed in 6.29s`。
+  **线上链路的实测**（`E:/WorkSpace/NewLight_BuildCache/download_resume_check/`）：浏览器端点带
+  `Range: bytes=0-4095` 返回 **206**、`Content-Range: bytes 0-4095/1500000000`、`Accept-Ranges: bytes`；
+  `release_asset_api_url` 把清单 URL 解析成资产 id `501132214`（与已发布的 part01 id 一致）且缓存命中即时；
+  同一时刻 `github.com` 那条 1 MiB Range 请求连 6 次全失败
+  （`WinError 10054` ×3、`WinError 10060` ×2、`RemoteDisconnected` ×1）而 `api.github.com` 正常服务——
+  即两条主机确实各自独立地挂，这正是回退存在的理由。
+- 2026-12-15: 第 8 次重建 CPU 核心并替换线上安装包，让装机版拿到时间均值与加固下载器。
+  **重建**：Git Bash 里 `cmd /c "build_cpu_installer.bat /rebuild"`（整条命令加引号才不会被
+  MSYS 把 `/rebuild` 改成 `D:/Git/rebuild`；日志确认 `Running PyInstaller...` 真的跑了）
+  → `rebuild8.log`：构建环境 `.conda_envs\newlight_caiman`（Python 3.11.15 + PyInstaller 6.21.0），
+  依赖探测 18 项全 OK，`Building COLLECT ... completed successfully` 在 310,605 ms，
+  批处理自带的 `/verify-only` 闸门 `Verification exit code: 0`，Inno
+  `Successful compile (203.563 sec)`。产物
+  `Output\NewLight_Analysis_Core_Setup_v1.0.3.exe` **473,152,520 bytes**、
+  SHA-256 `be99afe0f884f41fa4a6cafbd074964baf282ce7d72269c889d17f6670758a61`
+  （第 7 次那份 473,099,850 B / `8d15b156…`，+52,670 字节；模型权重一概没变）。
+  dist `1,573,907,854 bytes`、无 `_internal\GPU_Addon`、手册 887,222 B 在位、
+  包内 `check_backends.bat` 与仓库逐字节一致。既有告警两条不变：
+  `Hidden import 'seaborn' not found`（spec 里列了、构建环境没装，除 spec 外无人 import）与
+  `torch.utils.tensorboard` 子模块收集失败（无 tensorboard），都不影响五项闸门。
+  **静态进包核对**（`rebuild8_check\verify_frozen_payload.py` → `frozen_payload.log`）：
+  用 `PyInstaller.archive.readers.CArchiveReader` 打开 exe，`PYZ.pyz` 有 9,121 个模块；
+  逐模块抽出 code 对象、递归收集 `co_consts`/`co_names` 后做子串匹配（`extract()` 返回的是
+  code 对象而不是 .pyc 字节，f-string 还会被拆成多段字面量，所以只能这么比）——
+  `machine_setup` 9/9、`ui_text_zh` 2/2、`analysis_core` 4/4、`NewLight_Analysis` 2/2、
+  `workflow_core` 2/2 全命中，对照组 `ensure_gpu_addon_cv2_portable` / `patch_frozen_cv2`
+  也在（证明探针能分辨，而不是恒真）；散落文件 `_internal\gpu_addon_manifest.json` 793 B、
+  `_internal\tools\patch_frozen_cv2.py` 7,170 B 与仓库同名文件逐字节相同。
+  **运行时核对**（走包内 `_internal\NewLight_Worker.exe -c`，`frozen_runtime.log`）：
+  `PREPROCESS_PANEL_SPECS` 计数 **14**，`median_filter` 之后依次是
+  `temporal_bin_mean`、`frame_moving_average`、`background_subtract`，标签分别是
+  "时间 Bin 均值"（默认 `bin_frames=4`）与"时间滑动平均"（默认 `window=5`），
+  两个 id 都在 `workflow_core.SUPPORTED_FUNCTIONS`；`_download_to` 的签名带 `None` 哨兵
+  （`attempts/base/cap/sleep` 调用时才解析），`attempts=6 base=2.0 cap=30.0 timeout=300
+  reserve=536,870,912`，`ConnectionResetError`/SSL-EOF `URLError` 判为可重试、
+  `OSError(28)` 判为不可重试，`release_asset_api_url` 在冻结环境里照样解析出资产 id `501132214`。
+  **冻结二进制下的续传实测**（`verify_frozen_resume.py` → `frozen_resume.log`，本地
+  故意截断的 HTTP 服务器，20,000,000 字节、前 2 次只给 1/5 就断开）：服务器实际收到的
+  `Range` 是 `[None, bytes=4000000-, bytes=7200000-]`，命中 3 次，落盘与源逐字节相等、
+  SHA-256 校验通过；截断预算耗尽的那次保留 9,760,000 字节，异常文本里写明字节数与文件路径。
+  **一个会骗人的坑**：`_internal` 里确实有 `machine_setup.py`（与仓库同 SHA-256
+  `5c2c6460…`），`machine_setup.__file__` 就指向它——但给它追加 `QODER_HOTPATCH_SENTINEL`
+  后冻结 worker 再 import 仍取不到，**加载的是 PYZ 里的副本**，改散落 .py 对装机版无效，
+  必须重建（实验后已按 sha256 还原）。
+  **发布**：见下一条。
+
+- 2026-12-15: 第 8 次重建的资产替换上线——卡住的原因是我自己的上传方式，不是网络。
+  **卡住的现象**：urllib 流式 POST 连失败两次，都在同一位置——`469,762,048/473,152,520`
+  字节、`737.2 s` 与 `749.9 s`、`0.60/0.61 MB/s`，随后 `HTTP 400 Bad Request`。
+  两次都是传到 ~99.3%、耗时都卡在 12.5 分钟上下，所以是系统性的而不是抖动；
+  旧资产 `716564552` 全程没动，线上仍是第 7 次那份。
+  **对照实测（三条，都跑过）**：① 本机上行本身没被限——60 MiB POST 到
+  `speed.cloudflare.com/__up` 用 `7.74 s`、`8,126,153 B/s`；② 同一个 GitHub 上传入口换
+  curl 就快——`uploads.github.com/.../releases/364821243/assets` 两次 60 MiB `201`，
+  `11.20 s / 5,614,979 B/s` 与 `9.54 s / 6,595,387 B/s`（两条 `http_version` 都是 1.1，
+  所以不是 HTTP/2 的功劳；测试资产 `883282934`、`883283524` 随后各 `DELETE → 204`）；
+  ③ 473 MB 正式上传也走 curl：`201`、`36.71 s`、`12,890,626 B/s`。
+  **结论**：慢在 urllib 传文件体的方式。`http.client.send()` 对可 `read()` 的 body 按
+  8 KiB 一块 `sock.sendall` 且不关 Nagle，这条链路上一块几乎一个来回（8192 B / 0.6 MB/s
+  ≈ 13 ms/块）；curl 在同一个入口、同一个尺寸上快 10~20 倍（上面 ② 是实测），所以改成走 curl。
+  至于那个 400 到底是不是 GitHub 上传前端的时长上限——**这是推断，没验证**：473 MB 在
+  0.6 MB/s 下必然要 790 s，而两次都在 ~750 s 处收到 400；换成 curl 37 s 完成后不再复现，
+  也就没有再花一次上传去证它的必要。修客户端比求网络快有效。
+  旁注：为排除"是我数错了字节"写的本地回环对照 `rebuild8_check\verify_upload_body.py`
+  自己反倒报 `ConnectionAbortedError [WinError 10053]`（9 MiB POST 到 127.0.0.1 都被中止），
+  说明这条机器上 urllib 的大 POST 路径本身就不稳；换 curl 后这条不再是关键路径，没继续追。
+  **实现改动**（`rebuild8_check\publish_core_asset.py`）：`upload_file` 改为
+  `subprocess.run([curl, "-K", "-", ...])`，**带 token 的 header 走 stdin 的配置脚本而不是
+  argv**（argv 会被别的进程读到），`data-binary @` 让 curl 自己算 Content-Length 并流式读盘；
+  失败时打印 curl 退出码、`-w` 统计与响应体，并在**删旧资产之前**就 `SystemExit`，
+  所以任何一次失败都不会把线上安装包弄成半条命状态。
+  **换资产流水（全绿）**：5 字节探针 `POST → 201 id=883287660`、`DELETE → 204`；
+  正式上传 `201 id=883287747 name=NewLight_Analysis_Core_Setup_v1.0.3.exe size=473,152,520`；
+  GitHub 记的 `digest=sha256:be99afe0f884f41fa4a6cafbd074964baf282ce7d72269c889d17f6670758a61`
+  与本地 SHA-256 逐字符相同；`DELETE` 旧 `716564552 → 204`；
+  `PATCH` 回发布名 `NewLight_Analysis_Core_Setup_v1.0.1.exe → 200`（label 记了重建日期与
+  digest 前 12 位）；该 release 现在只有这一条资产，没有残留 starter；
+  公网链接 `Range: bytes=0-0` → **206** `bytes 0-0/473152520`，final host
+  `release-assets.githubusercontent.com`，即 `releases/download/v1.0.1/…exe` 这个文档里
+  在用的地址现在给的是第 8 次的字节。
+  **仍未上线的一条**：`229ad39`（把"下载卡住"从"文件操作失败"改判为"网络超时"）只在仓库里，
+  **不在这份安装包内**——它只是报错文案，不影响下载行为，搭下一次重建即可。
