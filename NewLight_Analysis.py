@@ -3255,7 +3255,13 @@ class NewLightApp:
         return bool(self.deepcad_cache_is_current() and self.deepcad_weight() > 0.0)
 
     def deepcad_blend_snapshot(self):
-        """Read the Tk-backed denoise toggle once on the UI thread so a worker can blend without Tk."""
+        """Read the Tk-backed denoise toggle once on the UI thread so a worker can blend without Tk.
+
+        Every movie-replacing step takes this snapshot on the UI thread and blends its own
+        inputs with `blended_movie_inputs`/`blended_channel_inputs`, because DeepCAD-RT used
+        to be a render-layer overlay only: 时间 bin、滑动平均、自动裁剪、行偏移校正 re-read the
+        raw movie and silently dropped the denoising the user was looking at.
+        """
         if not self.deepcad_blend_is_active():
             return None
         return {
@@ -3282,18 +3288,6 @@ class NewLightApp:
         if len(denoised) != len(channels):
             return channels
         return core.blend_channel_movies(channels, denoised, snapshot["weight"])
-
-    def processing_channel_movies(self):
-        """Channels a movie operation reads next — the same pixels the preview shows.
-
-        DeepCAD-RT used to be a render-layer blend only, so every time-domain step
-        (时间 bin、滑动平均) silently re-read the raw movie and dropped the denoising.
-        """
-        return self.blended_channel_inputs(self.channel_movies(), self.deepcad_blend_snapshot())
-
-    def processing_movie(self):
-        """The merged movie a movie operation reads next, honoring the DeepCAD-RT preview."""
-        return self.blended_movie_inputs(self.state.movie, self.deepcad_blend_snapshot())
 
     def clear_deepcad_cache(self):
         self.deepcad_denoised_movie = None
@@ -6333,9 +6327,12 @@ class NewLightApp:
             return
         try:
             self.apply_protocol(update_baseline=False)
-            source = self.state.movie
-            source_id = id(source)
-            channel_sources = tuple(self.channel_movies())
+            raw_source = self.state.movie
+            source_id = id(raw_source)
+            deepcad_snapshot = self.deepcad_blend_snapshot()
+            source = self.blended_movie_inputs(raw_source, deepcad_snapshot)
+            channel_sources = tuple(
+                self.blended_channel_inputs(self.channel_movies(), deepcad_snapshot))
             roi_sources = tuple(np.asarray(mask, dtype=bool).copy() for mask in self.state.roi_masks)
             roi_names = tuple(self.state.roi_names)
             roi_metadata = tuple(dict(item) for item in self.state.roi_metadata)
@@ -6373,6 +6370,7 @@ class NewLightApp:
                         cropped_metadata.append(dict(roi_metadata[index]) if index < len(roi_metadata) else {})
                 if cancel_event.is_set():
                     raise TaskCancelled()
+                deepcad_weight_used = float(deepcad_snapshot["weight"]) if deepcad_snapshot else 0.0
                 cache_meta = self.prepare_cache_step(
                     "自动裁剪无效边缘", tuple(channels) or (movie,), source_id=source_id)
                 if cancel_event.is_set():
@@ -6402,6 +6400,7 @@ class NewLightApp:
                     "baseline": baseline,
                     "projection": projection,
                     "removed_rois": len(roi_sources) - len(cropped_rois),
+                    "deepcad_weight": deepcad_weight_used,
                     **cache_meta,
                 }
 
@@ -6457,6 +6456,10 @@ class NewLightApp:
                     f"自动裁剪无效边缘完成：{width} x {height} -> "
                     f"{result['movie'].shape[2]} x {result['movie'].shape[1]} px{roi_note}。"
                 )
+                if result.get("deepcad_weight"):
+                    self.log(
+                        f"输入为 DeepCAD-RT 混合像素（权重 {result['deepcad_weight']:g}），降噪已并入本步结果。"
+                    )
                 self.commit_cache_step(
                     "自动裁剪无效边缘", result,
                     channels=tuple(result["channels"]) or (result["movie"],),

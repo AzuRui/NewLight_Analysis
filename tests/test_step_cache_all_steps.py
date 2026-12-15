@@ -60,6 +60,12 @@ class CachedStepTests(unittest.TestCase):
         self.app.state.roi_metadata = []
         self.app.state.converted_color_avi_path = ""
         self.app.vessel_mask = None
+        self.app.deepcad_enabled_var.set(False)
+        self.app.deepcad_weight_var.set("0.5")
+        self.app.deepcad_denoised_movie = None
+        self.app.deepcad_denoised_channels = ()
+        self.app.deepcad_cache_movie_id = None
+        self.app.deepcad_cache_invalid_start_frames = None
         self.movie = (np.arange(4 * 24 * 32, dtype=np.float32).reshape(4, 24, 32) * 1.37).astype(
             np.float32) + np.float32(0.25)
         self.set_movie(self.movie)
@@ -167,7 +173,7 @@ class CachedStepTests(unittest.TestCase):
         np.testing.assert_array_equal(channels_back[0], green)
         np.testing.assert_array_equal(channels_back[1], red)
 
-    def test_a_baked_denoise_is_recorded_on_the_crop_step(self):
+    def test_a_baked_denoise_is_recorded_on_the_shift_step(self):
         denoised = self.movie * np.float32(0.5) + np.float32(12.25)
         self.app.deepcad_enabled_var.set(True)
         self.app.deepcad_weight_var.set("0.7")
@@ -185,6 +191,29 @@ class CachedStepTests(unittest.TestCase):
         expected = core.apply_interlacing_shift_movie(blended, 1, row_parity="even")
         self.assertTrue(np.array_equal(self.cached_channels(entry)[0], expected))
         self.assertTrue(np.array_equal(self.app.state.movie, expected))
+
+    def test_a_baked_denoise_survives_the_auto_crop_step(self):
+        denoised = self.movie * np.float32(0.5) + np.float32(12.25)
+        self.app.deepcad_enabled_var.set(True)
+        self.app.deepcad_weight_var.set("0.7")
+        self.app.deepcad_denoised_movie = denoised
+        self.app.deepcad_denoised_channels = ()
+        self.app.deepcad_cache_movie_id = id(self.app.state.movie)
+        self.app.deepcad_cache_invalid_start_frames = self.app.state.invalid_start_frames
+        self.assertTrue(self.app.deepcad_blend_is_active())
+        bounds = (4, 3, 30, 22)
+        self.app.auto_crop_bounds = bounds
+        self.app.confirm_auto_crop_edges()
+        self.pump_tasks()
+        entry = self.entries()[1]
+        self.assertEqual(entry["deepcad_weight"], 0.7)
+        self.assertEqual(entry["parameters"]["bounds"], list(bounds))
+        blended = core.blend_movies(self.movie, denoised, 0.7)
+        expected = core.crop_movie_bounds(blended, bounds)
+        self.assertTrue(np.array_equal(self.cached_channels(entry)[0], expected))
+        self.assertTrue(np.array_equal(self.app.state.movie, expected))
+        self.assertFalse(np.array_equal(self.app.state.movie,
+                                        core.crop_movie_bounds(self.movie, bounds)))
 
     def test_a_stale_result_claims_no_step_and_leaves_no_files(self):
         other = self.movie + np.float32(1.0)

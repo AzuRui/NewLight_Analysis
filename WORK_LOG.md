@@ -2551,21 +2551,24 @@
   删掉已写出的字节；重开文件夹时 `prune_orphan_step_files` 扫掉未入库的残留。**故意仍不缓存的两处**：
   `undo`（只回内存快照，日志里明说缓存文件夹仍保留全部步骤、可选任意一步设为当前）与 3159 行的合并视图重建（不是新数据）。
   **实测（`step_cache_format/verify_all_steps_real.py` → `all_steps_real.log`：真实 Tk app + 真实任务队列 +
-  `example/2CAFE.avi` 副本 800×500×500 float32@10 Hz，一份在 RAM 800,000,000 B）**：000 载入 67,371,087 B（0.45 s）；
-  001 自动裁剪无效边缘 65,114,006 B（写+应用 2.21 s、读回 0.36 s、bit_exact=True、parameters.bounds=[8, 6, 492, 494]）；
-  002 时间 Bin 均值 30,380,129 B parent=1 frame_count=200；003 图像行偏移校正 34,340,791 B **deepcad_weight=0.7**，
-  缓存字节 == `shift(blend(raw, denoised, 0.7))`、!= `shift(raw)`，写完后叠层已清空（不会二次混合）；
-  004 去除血管/伪影 32,543,283 B threshold=88.0；005 CaImAn 运动矫正/去抖动 31,699,673 B，五项参数齐全；
-  006 新增1个通道 两文件 63,399,191 B，两通道各自 bit_exact、kind=通道；链条 parents=[None,0,1,2,3,4,5] 步号连续；
-  手工塞的 `step_099_被丢弃的写入.tif` 在重开时被清掉（`stray_gone=True`）；7 步 8 文件合计 324,848,160 B，
-  与 manifest 统计逐字节一致。
+  `example/2CAFE.avi` 副本 800×500×500 float32@10 Hz，一份在 RAM 800,000,000 B；第 1、3 步先把降噪叠层打开）**：
+  000 载入 67,371,087 B（0.49 s）；
+  001 自动裁剪无效边缘 69,899,738 B（写+应用 2.39 s、读回 0.17 s、bit_exact=True、parameters.bounds=[8, 6, 492, 494]、
+  **deepcad_weight=0.7**，缓存字节 == `crop(blend(raw, denoised, 0.7))`、!= `crop(raw)`）；
+  002 时间 Bin 均值 36,675,391 B parent=1 weight=0.0 frame_count=200；003 图像行偏移校正 34,897,404 B parent=2
+  **deepcad_weight=0.7**，缓存字节 == `shift(blend(raw, denoised, 0.7))`、!= `shift(raw)`，写完后叠层已清空（不会二次混合）；
+  004 去除血管/伪影 33,048,592 B threshold=88.0；005 CaImAn 运动矫正/去抖动 33,158,760 B，五项参数齐全；
+  006 新增1个通道 两文件 65,985,665 B，两通道各自 bit_exact、kind=通道；链条 parents=[None,0,1,2,3,4,5] 步号连续；
+  手工塞的 `step_099_被丢弃的写入.tif` 在重开时被清掉（`stray_gone=True`）；7 步 8 文件合计 341,036,637 B，
+  与 manifest 统计逐字节一致（混合后是小数像素，比整数原片难压，故比上一轮 324,848,160 B 略大）。
   **另一条 e2e（`verify_step_cache_e2e.py` → `e2e_after_wiring.log`）**：切回第 000 步恢复逐比特一致的原始像素、
   重开文件夹 `resumed_steps=[0,1] current=1` 后追加 `step=2 parent=1`、双通道步骤 `_ch1/_ch2` 可分、
   `steps.json` 为合法 JSON 且按执行顺序；这段数据 3 步 252,285,112 B 对 800,000,000 B 内存。
-  **判据**：`tests/test_step_cache.py` 16 项、`tests/test_step_cache_all_steps.py` 10 项（真 Tk + 真任务队列，
-  逐条断言步号/parent/parameters 以及"缓存字节 == 当前显示像素"）、`tests/test_deepcad_preprocessing_input.py` 6 项
+  **判据**：`tests/test_step_cache.py` 16 项、`tests/test_step_cache_all_steps.py` 11 项（真 Tk + 真任务队列，
+  逐条断言步号/parent/parameters 以及"缓存字节 == 当前显示像素"，裁剪与行偏移各有一条断言"叠层已并入且只并入一次"）、
+  `tests/test_deepcad_preprocessing_input.py` 6 项
   （含开关关闭、缓存过期、逐通道混合、finish 日志）。全量 `pytest tests -q` →
-  **1 failed, 507 passed, 1 skipped, 15 subtests passed in 31.71 s**；唯一失败是既有的
+  **1 failed, 508 passed, 1 skipped, 15 subtests passed in 31.61 s**；唯一失败是既有的
   `test_caiman_headless.py::test_caiman_version_uses_bundled_release_without_git_or_package_directory`
   （`newlight_cpu` 环境没有 torch，不是本轮回归）。
   **同轮另一条（提交 `a2011e3`）**：多通道伪彩保存不再只出一张合成片，额外按颜色各出一路
@@ -2574,3 +2577,17 @@
   PYZ 里，所以这些改动只在源码运行生效，装机版要等下一次重建。另外两条待定：分析后端
   （CaImAn/NeuroAlign/NeuroSeg3）仍读未混合原片；降噪本身不单独占一步号而是并进紧随其后的那一步
   （为保住实时权重滑杆预览），要不要给它独立编号等用户测完再定。
+
+- 2026-12-15: 补上上一条漏掉的一处——`confirm_auto_crop_edges` 当时仍读未混合原片，"开降噪再裁剪"会把叠层丢掉。
+  **改法**：与 `apply_movie_operation`/`run_image_shift_from_values` 同一套——UI 线程 `deepcad_blend_snapshot()`，
+  worker 里 `blended_movie_inputs`/`blended_channel_inputs` 后再 `crop_movie_bounds`，`source_id` 仍取原片
+  `id(self.state.movie)`（不是混合后数组的 id），结果带 `deepcad_weight` 入清单，finish 里权重非零就多打一行
+  "输入为 DeepCAD-RT 混合像素（权重 …），降噪已并入本步结果"。
+  **顺带删掉**：`processing_movie`/`processing_channel_movies` 两个 helper 全仓无人调用（各站点直接调
+  snapshot + blended_*），留着只会误导，理由挪进 `deepcad_blend_snapshot` 的 docstring。
+  **判据**：`tests/test_step_cache_all_steps.py` 新增 `test_a_baked_denoise_survives_the_auto_crop_step`
+  （断言 `entry["deepcad_weight"]==0.7` 且缓存字节 == `crop(blend(raw,denoised,0.7))`、!= `crop(raw)`），
+  原 `..._is_recorded_on_the_crop_step` 名不副实已改名 `..._on_the_shift_step`，setUp 里显式复位降噪相关字段避免串测污染。
+  真数据 `verify_all_steps_real.py` 第 1 步改成先开叠层，全绿（exit 0，`[done] all real-data step assertions passed`），
+  字节数已在上一条实测里更新。缓存三项测试 33 passed；全量 `pytest tests -q` → 1 failed, 508 passed, 1 skipped,
+  15 subtests passed in 31.61 s（唯一失败仍是环境缺 torch 的既有项）。仍按用户要求**不重建 exe、不碰线上资产**。
