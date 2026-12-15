@@ -235,6 +235,15 @@ def _describe_setup_error(exc: BaseException) -> str:
         )
     if isinstance(exc, zipfile.BadZipFile):
         return "缓存的安装包不是有效 ZIP 或已损坏；删除缓存后重新下载"
+    if isinstance(exc, (socket.timeout, TimeoutError)) or (
+        getattr(exc, "errno", None) is None and "timed out" in str(exc).lower()
+    ):
+        # socket.timeout subclasses OSError, so without this branch a stalled link reads
+        # as "文件操作失败" and sends the user to check their disk instead of their proxy.
+        return (
+            "网络超时：连接建立了但数据在超时时间内没有传完；"
+            "程序已按重试+断点续传处理，反复出现请换网络或配置代理"
+        )
     if isinstance(exc, OSError):
         code = getattr(exc, "errno", None)
         detail = getattr(exc, "strerror", None) or str(exc)

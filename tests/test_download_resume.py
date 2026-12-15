@@ -230,6 +230,29 @@ def test_ssl_eof_counts_as_a_flaky_link_and_is_explained():
     assert "续传" in text
 
 
+@pytest.mark.parametrize(
+    "exc",
+    [
+        socket.timeout("The read operation timed out"),
+        TimeoutError("The read operation timed out"),
+        OSError("timed out"),
+    ],
+)
+def test_a_stalled_link_is_reported_as_a_network_timeout_not_a_disk_problem(exc):
+    # socket.timeout subclasses OSError, so it used to land in the file-error branch and
+    # tell the user "文件操作失败 errno=None" while the actual fault was the link.
+    text = machine_setup._describe_setup_error(exc)
+    assert "网络超时" in text
+    assert "文件操作失败" not in text
+    assert machine_setup._is_retriable_download_error(exc) is True
+
+
+def test_a_real_filesystem_error_still_reads_as_a_file_failure():
+    text = machine_setup._describe_setup_error(OSError(28, "No space left on device"))
+    assert "文件操作失败" in text
+    assert "磁盘空间不足" in text
+
+
 def test_download_headers_carry_range_and_the_api_accept_type():
     browser = machine_setup._download_headers(
         "https://github.com/AzuRui/NewLight_Analysis/releases/download/gpu-addon-v1/x.part01", 0
