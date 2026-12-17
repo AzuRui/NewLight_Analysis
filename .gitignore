@@ -30,6 +30,9 @@ GPU_Addon_CUDA.zip.part*
 dist_gpu_worker/
 build_gpu_worker/
 build_gpu_addon/
+# Extracted addon bundle (~3.7 GB). machine_setup.ensure_gpu_addon rebuilds it from the
+# ProgramData cache, and the installer downloads it; it must never enter the repository.
+GPU_Addon/
 Output/
 *.spec.log
 

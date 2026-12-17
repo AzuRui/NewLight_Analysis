@@ -2591,3 +2591,57 @@
   真数据 `verify_all_steps_real.py` 第 1 步改成先开叠层，全绿（exit 0，`[done] all real-data step assertions passed`），
   字节数已在上一条实测里更新。缓存三项测试 33 passed；全量 `pytest tests -q` → 1 failed, 508 passed, 1 skipped,
   15 subtests passed in 31.61 s（唯一失败仍是环境缺 torch 的既有项）。仍按用户要求**不重建 exe、不碰线上资产**。
+
+- 2026-12-17: 保存不再自己发起降噪——"所见即所存"，并把烘进数据后的降噪复选框复位；顺带修好源码运行用不了降噪的环境问题。
+  **动因（用户两条）**：① "打开降噪后，保存会运行一次降噪，但之前本来就有降噪，为什么还要调用降噪"（附截图：
+  弹窗"后台处理失败：未找到 DeepCAD-RT PyTorch 文件夹 `E:\WorkSpace\DeepCAD-RT\DeepCAD_RT_pytorch`"，
+  日志里先有"已缓存第002步：时间滑动平均"、后有"已加入任务流：DeepCAD-RT 降噪并保存伪彩视频"）；
+  ② "现在突然使用不了降噪功能了，我是用 run_NewLight_Analysis 启动的软件"。
+  **②是环境不是回归（先按"用户报的原因只是假设"读过码和路径）**：`analysis_core.py:36-62` 的后端路径全在 import 期算，
+  非冻结模式的回退是 `WORKSPACE/DeepCAD-RT/DeepCAD_RT_pytorch`；实测 `E:\WorkSpace\DeepCAD-RT` 与
+  `E:\WorkSpace\NewLight_Analysis\GPU_Addon` 都不存在（源码运行从来就没有扩展包），而装机版
+  `dist\NewLight_Analysis\_internal\GPU_Addon` 有 3.7 GB。于是用 app 自己的安装代码补装（不是手解压缩包）：
+  `machine_setup.ensure_gpu_addon(REPO)` 复用 `%PROGRAMDATA%\NewLight_Analysis\GPU_Addon_CUDA.zip`
+  （2,580,860,596 B，SHA-256 与 `gpu_addon_manifest.json` 的 `a5252a41…` 核对一致）→ 日志"缓存校验通过，跳过下载"，
+  5471 条目 / 3.6 GB，**总耗时 70.6 s**，`result ok=True`，DeepCAD-RT 目录 / DeepCADRT_Model / worker 三项 exists=True
+  （脚本 `NewLight_BuildCache/addon_cache/install_addon_for_source_run.py` → `install_addon_source.log`）。
+  因为路径是 import 期常量，**必须重启软件**才生效。`GPU_Addon/`（3.7 GB）已加进 `.gitignore`，防止后续误 `git add`。
+  **①是真缺陷**：保存三处站点判的是"复选框勾着"（`deepcad_enabled_var.get()`），不是显示层那套
+  `deepcad_blend_is_active()`；而一步把叠层烘进数据后只 `clear_deepcad_cache()` 不清复选框——于是"开关开着 +
+  叠层为空"被保存理解成"还欠一次降噪"，在 worker 里调 `run_deepcad_sources`：已降噪像素被二次降噪、
+  一次纯 I/O 动作硬依赖 GPU 后端（后端不在就弹"后台处理失败"）、`_finish_pseudocolor_save` 还把第二轮结果
+  装回叠层并 redraw，导致**存完画面自己变了**。
+  **口径（用户在 AskUserQuestion 里选"按屏幕现状存 + 日志说明"）**：保存任务永不发起降噪，只取
+  `deepcad_blend_snapshot()` 这一份 UI 线程快照——有叠层就按权重混合后写盘，没叠层就按当前显示像素写盘并
+  打一行原因日志。根因也从源头修：新增 `retire_baked_deepcad_overlay(weight)`，在四处烘点
+  （`apply_movie_operation`、`confirm_auto_crop_edges`、`run_image_shift_from_values`、`run_remove_vessels_from_values`）
+  清叠层**并复位复选框**、日志"本步输入为 DeepCAD-RT 混合像素（权重 …），降噪已烘进这一步的结果；降噪开关已复位"，
+  这样 `ensure_deepcad_cache_async` 那条预览自动刷新也不会再重跑一遍降噪。
+  CaImAn 站点仍只 `clear_deepcad_cache()`，因为 `run_caiman_motion_from_values` 还在读未混合原片（待定项，未动）。
+  **删掉的死路**：单通道 fallthrough 的 `save_with_denoise` / 日志"已加入任务流：保存前运行 DeepCAD-RT 深度学习降噪" /
+  `_finish_deepcad_save`（含那个 `messagebox.showerror`）、`_finish_deepcad_channel_save`；伪彩与多通道任务标签去掉
+  "降噪并保存"字样（改为"保存伪彩视频（合成 + 各颜色单通道）"/"保存各通道视频"）；三处 finish 不再装回叠层、不再 redraw。
+  **判据（实测）**：新增 `tests/test_save_never_runs_deepcad.py` **8 passed**（`run_deepcad_sources` 被换成会抛
+  AssertionError 的桩，所以任何一次调用都直接红）：开关开着无叠层 → 标签"保存当前视频"、写出的就是显示像素、
+  日志含"按屏幕现状保存"；有叠层 → 写出的 == `blend(movie, denoised, 0.7)` 且后端零调用；叠层过期（`cache_movie_id` 不匹配）
+  → 退回不混合；双灰度通道 → `session_ch1/ch2` 各自 == 逐通道 blend、日志"已分别保存各通道视频（含 DeepCAD-RT 混合像素）"；
+  伪彩 → 合成片 + `session_绿色.tif`/`session_红色.tif` 仍然出、后端零调用；存完叠层对象与 `state.movie` 未变且无 redraw；
+  烘步骤后复选框 False、`deepcad_request_token` 递增、无烘合时复选框不动。
+  相关五文件 `pytest tests/test_step_cache.py tests/test_step_cache_all_steps.py
+  tests/test_deepcad_preprocessing_input.py tests/test_pseudocolor_deepcad.py tests/test_save_never_runs_deepcad.py -q`
+  → **50 passed in 7.30s**（42 = 16+11+6+9，加新 8）。全量 `pytest tests -q -rs` →
+  **1 failed, 516 passed, 1 skipped, 15 subtests passed in 42.92 s**（`pytest_full_20261217.log`）；
+  唯一失败仍是 `newlight_cpu` 缺 torch 的既有 `test_caiman_version_uses_bundled_release…`。
+  **总数会随 Tk 能否起窗浮动，别拿上一轮的 508/517 对表**：本轮日志里量到
+  `SKIPPED [1] tests\test_auto_crop_gui.py:49: Tk is unavailable: Can't find a usable tk.tcl…`；同一小时里另一次
+  同样命令跑出的是 `1 failed, 517 passed, 2 skipped … 50.94s`，条数对不齐（差 2 passed + 1 skipped），我没有逐条
+  核对是谁在变——只确认这个模块的 `setUpClass` 会因 Tk 起不来整类退化、且它是我唯一的嫌疑（未证实）。
+  **真数据一条（`NewLight_BuildCache/step_cache_format/verify_save_never_redenoises_real.py` → `save_never_redenoise.log`，
+  exit 0）**：真实 Tk + 真实任务队列 + `example/2CAFE.avi` 副本（800×500×500 float32@10 Hz）——先烘一步（step=1、
+  weight=0.7、`toggle_after=False`、缓存像素 == `bin(blend(raw,denoised,0.7),4)` 逐比特一致），再做四次保存
+  （无叠层 / 有叠层 / 双通道）：**四次 `deepcad_calls=0`**；导出的 float32 TIFF 200,035,694 B 与"直接把当前显示像素
+  交给 `core.save_movie`"写出的参考文件**逐字节相同**（`bytes_identical=True`）；开叠层那次 `equals_blend=True`、
+  `equals_raw=False`（证明混合进去的是叠层而不是二次降噪）；存完 `state.movie` 与叠层对象引用均未变。
+  验证目录 `save_pixels_case/`（含 9 个 ~200 MB 参考/导出 TIFF，合计 1,800,321,246 B）已在量完后删除，只留日志。
+  **本轮仍不做**：按"这次先不编译输出，我先测试"——**不重建 exe、不碰线上安装包**；主程序 .py 在 exe 的 PYZ 里，
+  所以这些改动只在源码运行生效。

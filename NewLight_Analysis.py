@@ -3302,6 +3302,25 @@ class NewLightApp:
         self.deepcad_request_token += 1
         self._display_limits_cache = {}
 
+    def retire_baked_deepcad_overlay(self, weight):
+        """Drop the overlay *and* the checkbox after a step bakes the blend into its pixels.
+
+        Leaving the checkbox ticked was the bug: 保存 (and the preview refresh in
+        `ensure_deepcad_cache_async`) then saw "denoise on, no overlay" and launched a second
+        DeepCAD-RT run on pixels that are already denoised, which both needed the GPU backend
+        at save time and double-denoised the exported file.
+        """
+        self.clear_deepcad_cache()
+        if not weight:
+            return
+        enabled_var = getattr(self, "deepcad_enabled_var", None)
+        if enabled_var is not None:
+            enabled_var.set(False)
+        self.log(
+            f"本步输入为 DeepCAD-RT 混合像素（权重 {weight:g}），降噪已烘进这一步的结果；"
+            "降噪开关已复位，如需再降噪请重新勾选。"
+        )
+
     def on_deepcad_toggle(self):
         if self.deepcad_enabled_var.get():
             self.deepcad_last_error = ""
@@ -5638,32 +5657,23 @@ class NewLightApp:
         channel_movies = self.channel_movies()
         channel_colors = self.channel_colors()
         save_bit_depth = self.movie_output_bit_depth(path)
-        deepcad_enabled = bool(self.deepcad_enabled_var.get())
+        # Only a *live* preview overlay may be blended at save time. A step that already baked
+        # the denoise into its pixels leaves the checkbox ticked but the cache empty, and
+        # re-running DeepCAD-RT there would denoise the denoised frames a second time. Saving
+        # is I/O: it takes the pixels on screen and never launches a denoise run of its own.
+        deepcad_overlay = self.deepcad_blend_snapshot()
+        if self.deepcad_enabled_var.get() and deepcad_overlay is None:
+            self.log(
+                "降噪开关是开着的，但当前没有可用的降噪叠层（已烘进缓存步骤、预览未完成或后端不可用）；"
+                "本次按屏幕现状保存，不再另跑一次 DeepCAD-RT。"
+            )
         shadows, highlights, brightness, contrast = self.display_controls()
 
         if self.channel_pseudocolor_enabled():
-            weight = self.deepcad_weight() if deepcad_enabled else 0.0
-            cached_denoised_channels = (
-                tuple(self.deepcad_denoised_channels)
-                if deepcad_enabled and self.deepcad_cache_is_current()
-                else ()
-            )
-            invalid_start_frames = int(self.state.invalid_start_frames)
-            invalid_end_frames = int(getattr(self.state, "invalid_end_frames", 0))
-            out_dir = self.deepcad_temp_dir()
+            weight = float(deepcad_overlay["weight"]) if deepcad_overlay else 0.0
+            denoised_channels = tuple(deepcad_overlay["channels"]) if deepcad_overlay else ()
 
             def save_pseudocolor(cancel_event):
-                denoised_movie = None
-                denoised_channels = cached_denoised_channels
-                deepcad_log = ""
-                if deepcad_enabled and not denoised_channels:
-                    denoised_movie, denoised_channels, deepcad_log = self.run_deepcad_sources(
-                        channel_movies,
-                        movie,
-                        out_dir,
-                        invalid_start_frames,
-                        cancel_event,
-                    )
                 path.parent.mkdir(parents=True, exist_ok=True)
                 display_kwargs = {
                     "shadows": shadows,
@@ -5731,212 +5741,60 @@ class NewLightApp:
                 return {
                     "path": path,
                     "channel_paths": channel_paths,
-                    "movie": denoised_movie,
-                    "channels": tuple(denoised_channels),
-                    "invalid_start_frames": invalid_start_frames,
-                    "log": deepcad_log,
+                    "weight": weight,
                 }
 
-            task_label = (
-                "DeepCAD-RT 降噪并保存伪彩视频（合成 + 各颜色单通道）"
-                if deepcad_enabled
-                else "保存伪彩视频（合成 + 各颜色单通道）"
+            self.enqueue_task(
+                "保存伪彩视频（合成 + 各颜色单通道）",
+                save_pseudocolor,
+                self._finish_pseudocolor_save,
             )
-            self.enqueue_task(task_label, save_pseudocolor, self._finish_pseudocolor_save)
             return
 
         if len(channel_movies) >= 2:
-            if deepcad_enabled:
-                weight = self.deepcad_weight()
-                cached_denoised_channels = (
-                    tuple(self.deepcad_denoised_channels)
-                    if self.deepcad_cache_is_current()
-                    else ()
-                )
-                out_dir = self.deepcad_temp_dir()
-                invalid_start_frames = int(self.state.invalid_start_frames)
-
-                def save_deepcad_channels(cancel_event):
-                    denoised_movie = None
-                    denoised_channels = cached_denoised_channels
-                    deepcad_log = ""
-                    if not denoised_channels:
-                        denoised_movie, denoised_channels, deepcad_log = self.run_deepcad_sources(
-                            channel_movies,
-                            movie,
-                            out_dir,
-                            invalid_start_frames,
-                            cancel_event,
-                        )
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    saved = []
-                    for idx, (raw_channel, denoised_channel) in enumerate(
-                        zip(channel_movies, denoised_channels),
-                        start=1,
-                    ):
-                        if cancel_event.is_set():
-                            raise TaskCancelled()
-                        channel_path = path.with_name(f"{path.stem}_ch{idx}{path.suffix}")
-                        self.save_movie_to_path(
-                            core.blend_movies(raw_channel, denoised_channel, weight),
-                            channel_path,
-                            fs=fs,
-                            bit_depth=save_bit_depth,
-                            display_settings=(shadows, highlights, brightness, contrast),
-                        )
-                        saved.append(channel_path)
-                    return {
-                        "paths": saved,
-                        "movie": denoised_movie,
-                        "channels": tuple(denoised_channels),
-                        "invalid_start_frames": invalid_start_frames,
-                        "log": deepcad_log,
-                    }
-
-                self.enqueue_task(
-                    "DeepCAD-RT 降噪并保存各通道视频",
-                    save_deepcad_channels,
-                    self._finish_deepcad_channel_save,
-                )
-                return
-
             def save_channels(cancel_event):
+                blended = self.blended_channel_inputs(channel_movies, deepcad_overlay)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 saved = []
-                for idx, channel_movie in enumerate(channel_movies, start=1):
+                for idx, channel_movie in enumerate(blended, start=1):
                     if cancel_event.is_set():
                         raise TaskCancelled()
                     channel_path = path.with_name(f"{path.stem}_ch{idx}{path.suffix}")
                     self.save_movie_to_path(channel_movie, channel_path, fs=fs, bit_depth=save_bit_depth, display_settings=(shadows, highlights, brightness, contrast))
                     saved.append(channel_path)
-                return saved
+                return {"paths": saved, "weight": float(deepcad_overlay["weight"]) if deepcad_overlay else 0.0}
 
-            self.enqueue_task(
-                "保存各通道视频",
-                save_channels,
-                lambda saved: self.log("已分别保存各通道视频：" + ", ".join(str(item) for item in saved)),
-            )
+            self.enqueue_task("保存各通道视频", save_channels, self._finish_channel_save)
             return
 
-        if not deepcad_enabled:
-            def save_plain(cancel_event):
-                path.parent.mkdir(parents=True, exist_ok=True)
-                self.save_movie_to_path(movie, path, fs=fs, bit_depth=save_bit_depth, display_settings=(shadows, highlights, brightness, contrast))
-                if cancel_event.is_set():
-                    raise TaskCancelled()
-                return path
-
-            self.enqueue_task("保存当前视频", save_plain, lambda result: self.log(f"视频已保存：{result}"))
-            return
-        weight = self.deepcad_weight()
-        if self.deepcad_cache_is_current():
-            denoised = self.deepcad_denoised_movie
-
-            def save_cached_denoise(cancel_event):
-                path.parent.mkdir(parents=True, exist_ok=True)
-                self.save_movie_to_path(
-                    core.blend_movies(movie, denoised, weight),
-                    path,
-                    fs=fs,
-                    bit_depth=save_bit_depth,
-                    display_settings=(shadows, highlights, brightness, contrast),
-                )
-                if cancel_event.is_set():
-                    raise TaskCancelled()
-                return path
-
-            self.enqueue_task(
-                "保存 DeepCAD-RT 视频",
-                save_cached_denoise,
-                lambda result: self.log(f"DeepCAD-RT 混合视频已保存：{result}"),
-            )
-            return
-
-        out_dir = self.deepcad_temp_dir()
-        invalid_start_frames = int(self.state.invalid_start_frames)
-        self.log("已加入任务流：保存前运行 DeepCAD-RT 深度学习降噪。")
-
-        def save_with_denoise(cancel_event):
-            payload = {"path": str(path), "movie": None, "channels": (), "log": "", "error": ""}
-            try:
-                denoised, denoised_channels, log = self.run_deepcad_sources(
-                    channel_movies,
-                    movie,
-                    out_dir,
-                    invalid_start_frames,
-                    cancel_event,
-                )
-                path.parent.mkdir(parents=True, exist_ok=True)
-                self.save_movie_to_path(
-                    core.blend_movies(movie, denoised, weight),
-                    path,
-                    fs=fs,
-                    bit_depth=save_bit_depth,
-                    display_settings=(shadows, highlights, brightness, contrast),
-                )
-                payload.update({
-                    "movie": denoised,
-                    "channels": denoised_channels,
-                    "log": log,
-                    "invalid_start_frames": invalid_start_frames,
-                })
-            except Exception as exc:
-                payload["error"] = str(exc)
+        def save_plain(cancel_event):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            source = self.blended_movie_inputs(movie, deepcad_overlay)
+            self.save_movie_to_path(source, path, fs=fs, bit_depth=save_bit_depth, display_settings=(shadows, highlights, brightness, contrast))
             if cancel_event.is_set():
                 raise TaskCancelled()
-            return payload
+            return path
 
-        self.enqueue_task("DeepCAD-RT 降噪并保存", save_with_denoise, self._finish_deepcad_save)
+        self.enqueue_task(
+            "保存 DeepCAD-RT 混合视频" if deepcad_overlay else "保存当前视频",
+            save_plain,
+            lambda result: self.log(
+                ("DeepCAD-RT 混合视频已保存：" if deepcad_overlay else "视频已保存：") + str(result)
+            ),
+        )
 
     def _finish_pseudocolor_save(self, payload):
-        if payload.get("movie") is not None and self.state.movie is not None:
-            self.deepcad_denoised_movie = payload["movie"]
-            self.deepcad_denoised_channels = tuple(payload.get("channels", ()) or ())
-            self.deepcad_cache_movie_id = id(self.state.movie)
-            self.deepcad_cache_invalid_start_frames = payload.get("invalid_start_frames")
-            self.deepcad_projection_cache = {}
-            self.clear_channel_render_cache()
-            self.redraw(preserve_view=True)
-        prefix = "DeepCAD-RT 伪彩视频" if payload.get("channels") else "伪彩视频"
+        prefix = "DeepCAD-RT 伪彩视频" if payload.get("weight") else "伪彩视频"
         self.log(f"{prefix}已保存：{payload['path']}")
         channel_paths = list(payload.get("channel_paths", ()) or ())
         if channel_paths:
             self.log(
                 f"{prefix}另存各颜色单通道：{', '.join(str(item.name) for item in channel_paths)}"
             )
-        log = str(payload.get("log", "")).strip()
-        if log:
-            self.log(log[-800:])
 
-    def _finish_deepcad_channel_save(self, payload):
-        if payload.get("movie") is not None and self.state.movie is not None:
-            self.deepcad_denoised_movie = payload["movie"]
-            self.deepcad_denoised_channels = tuple(payload.get("channels", ()) or ())
-            self.deepcad_cache_movie_id = id(self.state.movie)
-            self.deepcad_cache_invalid_start_frames = payload.get("invalid_start_frames")
-            self.deepcad_projection_cache = {}
-            self.clear_channel_render_cache()
-            self.redraw(preserve_view=True)
-        self.log("DeepCAD-RT 各通道视频已保存：" + ", ".join(str(item) for item in payload["paths"]))
-        log = str(payload.get("log", "")).strip()
-        if log:
-            self.log(log[-800:])
-
-    def _finish_deepcad_save(self, payload):
-        if payload.get("error"):
-            self.log(f"DeepCAD-RT 保存失败：{payload['error']}")
-            messagebox.showerror("DeepCAD-RT 保存", self.worker_error_summary(payload["error"]))
-            return
-        if payload.get("movie") is not None and self.state.movie is not None:
-            self.deepcad_denoised_movie = payload["movie"]
-            self.deepcad_denoised_channels = tuple(payload.get("channels", ()) or ())
-            self.deepcad_cache_movie_id = id(self.state.movie)
-            self.deepcad_cache_invalid_start_frames = payload.get("invalid_start_frames")
-            self.deepcad_projection_cache = {}
-        self.log(f"DeepCAD-RT 混合视频已保存：{payload['path']}")
-        log = str(payload.get("log", "")).strip()
-        if log:
-            self.log(log[-800:])
+    def _finish_channel_save(self, payload):
+        suffix = "（含 DeepCAD-RT 混合像素）" if payload.get("weight") else ""
+        self.log("已分别保存各通道视频" + suffix + "：" + ", ".join(str(item) for item in payload["paths"]))
 
     def param_dialog(self, title, fields):
         if self.parameter_panel is not None:
@@ -6068,14 +5926,10 @@ class NewLightApp:
                 self.state.traces = None
                 self.state.display_image = result["projection"]
                 self.display_source = ("projection", projection_mode)
-                self.clear_deepcad_cache()
+                self.retire_baked_deepcad_overlay(result.get("deepcad_weight"))
                 self.update_frame_controls()
                 self.update_channel_color_buttons()
                 self.redraw(preserve_view=False)
-                if result.get("deepcad_weight"):
-                    self.log(
-                        f"输入为 DeepCAD-RT 混合像素（权重 {result['deepcad_weight']:g}），降噪已并入本步结果。"
-                    )
                 self.commit_cache_step(
                     label,
                     result,
@@ -6439,7 +6293,7 @@ class NewLightApp:
                 self.vessel_mask = None
                 self.mark_movie_changed()
                 self.clear_channel_render_cache()
-                self.clear_deepcad_cache()
+                self.retire_baked_deepcad_overlay(result.get("deepcad_weight"))
                 self.update_frame_controls()
                 self.update_channel_color_buttons()
                 self._view_limits = None
@@ -6456,10 +6310,6 @@ class NewLightApp:
                     f"自动裁剪无效边缘完成：{width} x {height} -> "
                     f"{result['movie'].shape[2]} x {result['movie'].shape[1]} px{roi_note}。"
                 )
-                if result.get("deepcad_weight"):
-                    self.log(
-                        f"输入为 DeepCAD-RT 混合像素（权重 {result['deepcad_weight']:g}），降噪已并入本步结果。"
-                    )
                 self.commit_cache_step(
                     "自动裁剪无效边缘", result,
                     channels=tuple(result["channels"]) or (result["movie"],),
@@ -6768,17 +6618,13 @@ class NewLightApp:
                 self.state.traces = None
                 self.state.display_image = result["projection"]
                 self.display_source = ("projection", projection_mode)
-                self.clear_deepcad_cache()
+                self.retire_baked_deepcad_overlay(result.get("deepcad_weight"))
                 self.update_frame_controls()
                 self.update_channel_color_buttons()
                 self.redraw(preserve_view=False)
                 row_name = "奇数行" if row_parity == "odd" else "偶数行"
                 channel_note = "，已应用于全部通道" if result["channels"] else ""
                 self.log(f"图像行偏移校正：估计偏移={result['shift']} px，移动{row_name}{channel_note}。")
-                if result.get("deepcad_weight"):
-                    self.log(
-                        f"输入为 DeepCAD-RT 混合像素（权重 {result['deepcad_weight']:g}），降噪已并入本步结果。"
-                    )
                 self.commit_cache_step(
                     "图像行偏移校正", result,
                     channels=tuple(result["channels"]) or (result["movie"],),
@@ -6911,15 +6757,11 @@ class NewLightApp:
             self.state.traces = None
             self.state.display_image = result["projection"]
             self.display_source = ("projection", projection_mode)
-            self.clear_deepcad_cache()
+            self.retire_baked_deepcad_overlay(result.get("deepcad_weight"))
             self.update_frame_controls()
             self.update_channel_color_buttons()
             self.redraw(preserve_view=False)
             self.log(f"处理完成：{label}")
-            if result.get("deepcad_weight"):
-                self.log(
-                    f"输入为 DeepCAD-RT 混合像素（权重 {result['deepcad_weight']:g}），降噪已并入本步结果。"
-                )
             self.commit_cache_step(
                 label, result,
                 channels=tuple(result["channels"]) or (result["movie"],),
