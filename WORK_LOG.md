@@ -2638,8 +2638,8 @@
   核对是谁在变——只确认这个模块的 `setUpClass` 会因 Tk 起不来整类退化、且它是我唯一的嫌疑（未证实）。
   **真数据一条（`NewLight_BuildCache/step_cache_format/verify_save_never_redenoises_real.py` → `save_never_redenoise.log`，
   exit 0）**：真实 Tk + 真实任务队列 + `example/2CAFE.avi` 副本（800×500×500 float32@10 Hz）——先烘一步（step=1、
-  weight=0.7、`toggle_after=False`、缓存像素 == `bin(blend(raw,denoised,0.7),4)` 逐比特一致），再做四次保存
-  （无叠层 / 有叠层 / 双通道）：**四次 `deepcad_calls=0`**；导出的 float32 TIFF 200,035,694 B 与"直接把当前显示像素
+  weight=0.7、`toggle_after=False`、缓存像素 == `bin(blend(raw,denoised,0.7),4)` 逐比特一致），再做三次保存
+  （无叠层 / 有叠层 / 双通道）：**每次 `deepcad_calls=0`**；导出的 float32 TIFF 200,035,694 B 与"直接把当前显示像素
   交给 `core.save_movie`"写出的参考文件**逐字节相同**（`bytes_identical=True`）；开叠层那次 `equals_blend=True`、
   `equals_raw=False`（证明混合进去的是叠层而不是二次降噪）；存完 `state.movie` 与叠层对象引用均未变。
   验证目录 `save_pixels_case/`（含 9 个 ~200 MB 参考/导出 TIFF，合计 1,800,321,246 B）已在量完后删除，只留日志。
