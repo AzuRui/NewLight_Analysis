@@ -2645,3 +2645,50 @@
   验证目录 `save_pixels_case/`（含 9 个 ~200 MB 参考/导出 TIFF，合计 1,800,321,246 B）已在量完后删除，只留日志。
   **本轮仍不做**：按"这次先不编译输出，我先测试"——**不重建 exe、不碰线上安装包**；主程序 .py 在 exe 的 PYZ 里，
   所以这些改动只在源码运行生效。
+
+- 2026-12-17: 第 9 次重建 CPU 核心并替换线上安装包——上面两条"只在源码里"的改动（缓存文件夹/所见即所处理、保存所见即所存）从此进装机版。
+  **授权**：用户测完回报"这一版可以发布了，没有异常"，解除上一条"先不编译输出"的限制。
+  **重建**：Git Bash 里 `cmd /c "build_cpu_installer.bat /rebuild"`（一条命令跑完 exe + 安装包），日志
+  `NewLight_BuildCache/rebuild9_check/rebuild9.log`（13,201 行，`BUILD_EXIT=0`）。构建 Python 是
+  `.conda_envs\newlight_caiman`（PyInstaller 6.21.0，contrib hooks 2026.6），17 个构建依赖全 OK，NeuSuite2p CPU 模型
+  staging 通过。分段计时：Analysis 起于 20,581 ms、PYZ 250,239→254,745 ms、COLLECT 完成于 **275,487 ms**
+  （第 8 次 310,605 ms）；Inno `Successful compile (162.719 sec)`（第 8 次 203.563 s）。
+  **产物**：`Output\NewLight_Analysis_Core_Setup_v1.0.3.exe` **473,180,283 B**（第 8 次 473,152,520，**+27,763**）、
+  SHA-256 `6fe890579958c87f1b65d5f7ea8f5e70d4b007041094e80a963a0def587574c1`；主 exe 76,198,069 B；
+  `dist` 1,573,950,962 B / 12,775 文件、**无 `_internal\GPU_Addon`**（构建脚本本来就拦）、包内手册 887,222 B
+  与 `Release_Assets\NewLight_Analysis_User_Manual.pdf` 逐字节一致、包内 `check_backends.bat` 与仓库一致；
+  包内五项闸门（core imports / ROI Excel / CPU fast ROI / CaImAn / GPU 可选跳过）全 `exit code 0`，
+  `Verification exit code: 0`。
+  **只重建核心，没重传 GPU 扩展**：`17f2828`（第 8 次的记录提交）到 HEAD 的代码 diff 只有 `NewLight_Analysis.py`
+  与 `analysis_core.py` 加测试，`machine_setup.py` / `ui_text_zh.py` / `workflow_core.py` 一行没动，所以线上
+  `GPU_Addon_CUDA.zip` 与 `gpu_addon_manifest.json` 2.0.1 照旧。tag `v1.0.1` 上现在只有一个资产（核心安装包），
+  扩展资产在 `gpu-addon-v1`，本次没碰。
+  **冻结核对（`NewLight_BuildCache/rebuild9_check/`）**：`verify_frozen_payload9.py` → `frozen_payload9.log`
+  `PAYLOAD_EXIT=0`——`CArchiveReader` 开 exe，PYZ **9,121** 模块，NEW 标记 `NewLight_Analysis` **9/9**
+  （`retire_baked_deepcad_overlay`、按屏幕现状保存、保存 DeepCAD-RT 混合视频、降噪开关已复位、
+  `prepare_cache_step`/`commit_cache_step`/`discard_cache_step`、`deepcad_blend_snapshot`、另存各颜色单通道）、
+  `analysis_core` **7/7**（`newlight_step_cache` 与五个缓存函数 + `ensure_step_cache_writable`）；
+  CONTROL（第 7/8 次的标记）`NewLight_Analysis` 2/2、`analysis_core` 4/4、`machine_setup` 5/5、
+  `ui_text_zh` 2/2、`workflow_core` 2/2 全命中，`failures=0`；三个散文件（manifest / `patch_frozen_cv2.py` / 手册）
+  `identical_to_repo=True`。`probe_frozen_runtime9.py` 走包内 `_internal\NewLight_Worker.exe -c` → `run_verify9.log`
+  `PROBE_EXIT=0` 且同一脚本里 `check_backends.bat /verify-only` 再次 `Verification exit code: 0`：
+  `IS_FROZEN=True`、`GPU_ADDON_DIR`/`DEEPCADRT_DIR` `present=False`（核心包本就不含扩展，装完扩展才会有）；
+  `NewLightApp` 上 `retire_baked_deepcad_overlay(self, weight)`、`deepcad_blend_snapshot(self)`、
+  `prepare_cache_step(self, label, channels, source_id=None)`、`commit_cache_step`、`_finish_channel_save`、
+  `_finish_pseudocolor_save` 全在，被删的 `_finish_deepcad_save` / `_finish_deepcad_channel_save` `present=False`；
+  **冻结代码跑真缓存往返**：`format=newlight_step_cache`、step 0 两个通道写成 `step_000_…_ch1/ch2.tif` 共 1,427 B、
+  `reload byte-exact=[True, True]` 且 dtype 仍是 `float32`、`deepcad_weight=0.7` 记账正确、手工放的孤立文件
+  被 `prune_orphan_step_files` 删掉而两个正式文件保留（`round-trip ok=True`）；`blend_movies(w=1.0)` 恒等。
+  **发布（`publish_core_asset.py --publish` → `publish_core9.log`，`PUBLISH_EXIT=0`）**：探针 `POST 5 B → 201`
+  `id=895809414` / `DELETE → 204`；curl 上传 `201` 新资产 **`id=895809655`**、`53.62 s / 8.42 MB/s`
+  （token 由 `git credential fill` 取、经 stdin 配置进 curl，不进 argv、全程没打印）；GitHub 存的
+  `digest=sha256:6fe89057…7574c1` 与本地逐字符相同；`DELETE` 旧资产 `883287747 → 204`；
+  `PATCH → 200` 把名字改回发布名，所以 `releases/download/v1.0.1/NewLight_Analysis_Core_Setup_v1.0.1.exe`
+  这个链接不变（label 记 `rebuilt 2026-12-17` + sha 前 12 位）；公网 `Range: bytes=0-0` → **206**
+  `bytes 0-0/473180283`。事后 `verify_live_bytes9.py`（资产 id 改成从 release 现读，不再写死）→ `LIVE_EXIT=0`：
+  头/中/尾三段（8 KiB + 8 KiB + 4 KiB）**这次都由 `github.com` browser 路由**服务，三段与本地包逐字节全等、
+   advertised 总长一致。
+  **装机版用户会看到的**：与源码运行同一套——每步落无损缓存、开降噪后任何处理都读混合像素、烘过的步骤自动复位
+  降噪复选框、保存再也不会自己发起一次降噪。手册仍是 `Release_Assets` 那份 887,222 B；根目录那份用户自己改过的
+  `NewLight_Analysis用户使用手册.pdf`（2,367,560 B，未提交）我没动，也不进包——若要装机版带新手册，得先替换
+  `Release_Assets` 那份再重建。
